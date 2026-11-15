@@ -20,6 +20,7 @@
 /legacy-next/node_modules/
 /legacy-next/.next/
 /backend/dist/
+/backend/storage/
 /frontend/dist/
 /frontend/.vite/
 

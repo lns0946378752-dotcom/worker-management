@@ -64,7 +64,7 @@ function App() {
       if (result.status === "authenticated") {
         setAccessToken(result.token);
         setAccount(result.account);
-        setView(resolveView(window.location.hash, result.account.role));
+        setView(resolveView(window.location.hash, result.account.role, Boolean(result.account.hasWorkerListGrant)));
         if (window.location.pathname === "/admin" && result.account.role === "admin") {
           window.history.replaceState({}, "", "/" + window.location.hash);
           setAdminRoute(false);
@@ -87,15 +87,35 @@ function App() {
     if (account) window.history.replaceState(null, "", window.location.pathname + viewToHash(view));
   }, [account, view]);
 
-  // A token that stops being accepted mid-session ends the session instead of leaving a half-working UI.
+  // A token that stops being accepted mid-session ends the session; a 403 refreshes server permissions immediately.
   useEffect(() => {
     const id = api.interceptors.response.use(undefined, (failure: unknown) => {
       const sentToken = Boolean(api.defaults.headers.common.Authorization);
-      if (sentToken && getErrorStatus(failure) === 401) {
+      const status = getErrorStatus(failure);
+      if (sentToken && status === 401) {
         setAccessToken(null);
         setAccount(null);
         setView("home");
         setNotice("Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.");
+      } else if (sentToken && status === 403) {
+        const token = readToken(getTokenStorage().storage);
+        if (token) {
+          void fetchCurrentAccount(token).then(
+            (fresh) => {
+              setAccount(fresh);
+              setView((current) => resolveView(viewToHash(current), fresh.role, Boolean(fresh.hasWorkerListGrant)));
+            },
+            (meError: unknown) => {
+              const meStatus = getErrorStatus(meError);
+              if (meStatus === 401 || meStatus === 403) {
+                setAccessToken(null);
+                setAccount(null);
+                setView("home");
+                setNotice("Tài khoản hiện không được phép truy cập. Vui lòng đăng nhập lại.");
+              }
+            }
+          );
+        }
       }
       return Promise.reject(failure);
     });
@@ -179,7 +199,7 @@ function App() {
       }
       const persisted = setAccessToken(response.data.token);
       setAccount(response.data.user);
-      if (response.data.user.role === "admin") setView("dashboard");
+      setView(resolveView(window.location.hash, response.data.user.role, Boolean(response.data.user.hasWorkerListGrant)));
       if (adminRoute) {
         window.history.replaceState({}, "", "/");
         setAdminRoute(false);
@@ -262,7 +282,11 @@ function App() {
   }
 
   const canManage = account?.role === "admin";
-  const canCreateWorker = account?.role === "admin" || account?.role === "sale" || account?.role === "nvvp";
+  const hasNvvpGrant = account?.role === "nvvp" && Boolean(account.hasWorkerListGrant);
+  const canCreateWorker = canManage || account?.role === "sale" || hasNvvpGrant;
+  const canViewWorkers = canManage || account?.role === "sale" || hasNvvpGrant;
+  const canEditWorkers = canManage || account?.role === "sale" || hasNvvpGrant;
+  const canDeleteWorkers = canManage || hasNvvpGrant;
 
   if (restoring) {
     return (
@@ -389,13 +413,17 @@ function App() {
           </button>
         )}
         {canManage && (
+          <button className={view === "dashboard" ? "tab active" : "tab"} onClick={() => setView("dashboard")}>
+            <span aria-hidden="true">▦</span> Tổng quan
+          </button>
+        )}
+        {canViewWorkers && (
+          <button className={view === "workers" ? "tab active" : "tab"} onClick={() => setView("workers")}>
+            <span aria-hidden="true">☷</span> Danh sách công nhân
+          </button>
+        )}
+        {canManage && (
           <>
-            <button className={view === "dashboard" ? "tab active" : "tab"} onClick={() => setView("dashboard")}>
-              <span aria-hidden="true">▦</span> Tổng quan
-            </button>
-            <button className={view === "workers" ? "tab active" : "tab"} onClick={() => setView("workers")}>
-              <span aria-hidden="true">☷</span> Danh sách công nhân
-            </button>
             <button className={view === "companies" ? "tab active" : "tab"} onClick={() => setView("companies")}>
               <span aria-hidden="true">▤</span> Công ty
             </button>
@@ -461,8 +489,16 @@ function App() {
         </section>
       )}
 
-      {account && canManage && (view === "dashboard" || view === "accounts" || view === "workers" || view === "audit") && (
-        <AdminPanel view={view} currentUserId={account.id} notify={notify} />
+      {account && ((canManage && (view === "dashboard" || view === "accounts" || view === "audit")) || (canViewWorkers && view === "workers")) && (
+        <AdminPanel
+          view={view}
+          currentUserId={account.id}
+          role={account.role}
+          hasWorkerListGrant={hasNvvpGrant}
+          canEdit={canEditWorkers}
+          canDelete={canDeleteWorkers}
+          notify={notify}
+        />
       )}
       {view === "companies" && canManage && (
         <section className="content">

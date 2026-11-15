@@ -1,0 +1,7 @@
+name: Worker Management Test
+values:
+  - key: baseUrl
+    value: ''
+  - key: adminToken
+    value: ''
+color: 180

@@ -16,9 +16,11 @@ import authRoutes from "./routes/auth-routes.js";
 import companyRoutes from "./routes/company-routes.js";
 
 const app = express();
-const allowedOrigins = (process.env.CLIENT_ORIGIN ?? "http://localhost:5173")
+const configuredOrigins = (process.env.CLIENT_ORIGIN ?? "http://localhost:5173")
   .split(",")
-  .map((origin) => origin.trim());
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+const allowedOrigins = Array.from(new Set(["http://localhost:5173", "http://localhost:4000", ...configuredOrigins]));
 
 app.disable("x-powered-by");
 app.use(helmet());

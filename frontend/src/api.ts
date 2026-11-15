@@ -3,7 +3,7 @@ import axios from "axios";
 import { writeToken, getTokenStorage } from "./session";
 
 export const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL ?? "http://localhost:4000/api",
+  baseURL: import.meta.env?.VITE_API_URL ?? "http://localhost:4000/api",
   headers: { "Content-Type": "application/json" },
   timeout: 10_000,
 });
@@ -15,6 +15,7 @@ export type Account = {
   fullName: string;
   email: string;
   role: Role;
+  hasWorkerListGrant?: boolean;
 };
 
 export type Company = {
@@ -58,7 +59,24 @@ export type WorkerSummary = {
   centerName: string | null;
   companyId: string | null;
   companyName: string | null;
+  saleUserId?: string | null;
+  saleFullName?: string | null;
   createdAt: string;
+};
+
+export type SaleOption = {
+  id: string;
+  fullName: string;
+  email: string;
+};
+
+export type WorkerListQuery = {
+  page: number;
+  pageSize: number;
+  search?: string;
+  companyId?: string;
+  centerName?: string;
+  saleUserId?: string;
 };
 
 export type WorkerGender = "male" | "female" | "other";
@@ -83,11 +101,27 @@ export type WorkerProfileInput = {
   note?: string | null;
 };
 
+export type IdCardSide = "front" | "back";
+export type IdCardMimeType = "image/jpeg" | "image/png";
+
+export type IdCardMetadata = {
+  hasImage: boolean;
+  mimeType: IdCardMimeType;
+  sizeBytes: number;
+  uploadedAt: string;
+};
+
+export type WorkerIdCardsStatus = {
+  front: IdCardMetadata | null;
+  back: IdCardMetadata | null;
+};
+
 export type WorkerProfile = WorkerProfileInput & {
   id: string;
   createdBy: string | null;
   createdAt: string;
   updatedAt: string | null;
+  idCards?: WorkerIdCardsStatus;
 };
 
 export type AdminOverview = {

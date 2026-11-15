@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
 
+import { toPublicUser } from "../services/auth-core.js";
 import { loginUser, registerUser } from "../services/auth-service.js";
 
 export async function register(request: Request, response: Response) {
@@ -13,6 +14,5 @@ export async function login(request: Request, response: Response) {
 }
 
 export async function currentUser(request: Request, response: Response) {
-  const { id, fullName, email, role, status } = request.auth!;
-  response.json({ user: { id, fullName, email, role, status } });
+  response.json({ user: toPublicUser(request.auth!) });
 }

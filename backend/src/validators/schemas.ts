@@ -79,6 +79,8 @@ export const listQuerySchema = z.object({
   search: z.string().trim().max(120).optional(),
   district: z.string().trim().max(120).optional(),
   companyId: z.guid().optional(),
+  centerName: z.string().trim().max(160).optional(),
+  saleUserId: z.guid().optional(),
 });
 
 export type ListQuery = z.infer<typeof listQuerySchema>;

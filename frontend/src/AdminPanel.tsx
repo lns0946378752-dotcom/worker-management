@@ -7,11 +7,30 @@ import {
   type AdminOverview,
   type AdminUser,
   type AuditLogEntry,
+  type Company,
   type PageResult,
   type Role,
+  type SaleOption,
   type WorkerSummary,
 } from "./api";
 import { WorkerForm } from "./WorkerForm";
+import {
+  PAGE_SIZE_OPTIONS,
+  canFilterBySale,
+  clampPageAfterLoad,
+  createInitialWorkerListState,
+  emptyWorkerFilters,
+  formatPaginationSummary,
+  hasActiveWorkerFilters,
+  resetWorkerFilters,
+  resolveWorkersTableStatus,
+  toWorkerListQuery,
+  updateWorkerFilter,
+  updateWorkerPage,
+  updateWorkerPageSize,
+  type WorkerFilterValues,
+  type WorkerPageSize,
+} from "./workerListState";
 
 export type AdminView = "dashboard" | "accounts" | "workers" | "audit";
 
@@ -20,6 +39,10 @@ type UsersData = ReturnType<typeof useAdminUsers>;
 type Props = {
   view: AdminView;
   currentUserId: string;
+  role?: Role;
+  hasWorkerListGrant?: boolean;
+  canEdit?: boolean;
+  canDelete?: boolean;
   notify: (kind: "error" | "success", message: string) => void;
 };
 
@@ -264,7 +287,7 @@ function PermissionsPage({ notify, users, loading, reload }: Pick<Props, "notify
           {selected.role === "nvvp" && (
             <>
               <h4>Quyền xem danh sách nhân sự</h4>
-              <p>Hiện tại: <strong>{selected.hasWorkerListGrant ? "Đã được cấp" : "Chưa được cấp"}</strong> (chỉ xem, không thêm/sửa/xóa).</p>
+              <p>Hiện tại: <strong>{selected.hasWorkerListGrant ? "Đã được cấp" : "Chưa được cấp"}</strong> (quản lý toàn bộ hồ sơ công nhân: xem, thêm, sửa, xóa).</p>
               <div className="admin-actions">
                 {selected.hasWorkerListGrant ? (
                   <button className="button button-danger" disabled={!editable || busy} onClick={() => void setGrant(false)}>Thu hồi quyền</button>
@@ -275,26 +298,87 @@ function PermissionsPage({ notify, users, loading, reload }: Pick<Props, "notify
             </>
           )}
 
-          {(selected.role === "sale" || selected.role === "user") && <p>Vai trò này không có quyền xem danh sách nhân sự.</p>}
+          {selected.role === "sale" && <p>Vai trò Sale được xem và sửa các hồ sơ do mình phụ trách.</p>}
+          {selected.role === "user" && <p>Vai trò này không có quyền xem danh sách nhân sự.</p>}
         </div>
       )}
     </section>
   );
 }
 
-function WorkersAdminPage({ notify }: Pick<Props, "notify">) {
-  const [page, setPage] = useState(1);
+function WorkersAdminPage({
+  role = "admin",
+  hasWorkerListGrant = true,
+  canEdit = true,
+  canDelete = true,
+  notify,
+}: Pick<Props, "role" | "hasWorkerListGrant" | "canEdit" | "canDelete" | "notify">) {
+  const showSaleFilter = canFilterBySale(role, hasWorkerListGrant);
+  const [listState, setListState] = useState(createInitialWorkerListState);
+  const [debouncedFilters, setDebouncedFilters] = useState<WorkerFilterValues>(emptyWorkerFilters);
+  const [companies, setCompanies] = useState<Company[]>([]);
+  const [sales, setSales] = useState<SaleOption[]>([]);
   const [data, setData] = useState<PageResult<WorkerSummary> | null>(null);
+  const [loading, setLoading] = useState(true);
   const [editor, setEditor] = useState<{ id?: string } | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    api
+      .get<PageResult<Company>>("/companies", { params: { page: 1, pageSize: 100, sort: "name:asc" } })
+      .then((response) => {
+        if (active) setCompanies(response.data.items);
+      })
+      .catch((error: unknown) => {
+        if (active) notify("error", getErrorMessage(error));
+      });
+
+    if (showSaleFilter) {
+      api
+        .get<{ items: SaleOption[] }>("/workers/sales")
+        .then((response) => {
+          if (active) setSales(response.data.items);
+        })
+        .catch((error: unknown) => {
+          if (active) notify("error", getErrorMessage(error));
+        });
+    } else {
+      setSales([]);
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [showSaleFilter, notify]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedFilters(listState.filters);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [listState.filters]);
+
   const load = useCallback(async () => {
+    setLoading(true);
     try {
-      const response = await api.get<PageResult<WorkerSummary>>("/workers", { params: { page, pageSize: 10 } });
+      const query = toWorkerListQuery(
+        { page: listState.page, pageSize: listState.pageSize, filters: debouncedFilters },
+        role,
+        hasWorkerListGrant
+      );
+      const response = await api.get<PageResult<WorkerSummary>>("/workers", { params: query });
+      const validPage = clampPageAfterLoad(listState.page, response.data.pagination.totalPages);
+      if (validPage !== listState.page) {
+        setListState((current) => ({ ...current, page: validPage }));
+        return;
+      }
       setData(response.data);
     } catch (error) {
       notify("error", getErrorMessage(error));
+    } finally {
+      setLoading(false);
     }
-  }, [page, notify]);
+  }, [listState.page, listState.pageSize, debouncedFilters, role, hasWorkerListGrant, notify]);
 
   useEffect(() => {
     void load();
@@ -311,16 +395,22 @@ function WorkersAdminPage({ notify }: Pick<Props, "notify">) {
     }
   }
 
-  const totalPages = data?.pagination.totalPages ?? 1;
+  const totalPages = Math.max(1, data?.pagination.totalPages ?? 1);
+  const hasFilters = hasActiveWorkerFilters(listState.filters, showSaleFilter);
+  const tableStatus = resolveWorkersTableStatus({
+    loading,
+    itemsCount: data?.items.length ?? 0,
+    hasActiveFilters: hasFilters,
+  });
 
-  if (editor) {
+  if (editor && canEdit) {
     return (
       <section className="content">
         <div className="section-heading">
           <div><h2>{editor.id ? "Sửa hồ sơ công nhân" : "Tạo hồ sơ công nhân"}</h2><p>Các trường có dấu * là bắt buộc.</p></div>
         </div>
         <WorkerForm
-          role="admin"
+          role={role}
           workerId={editor.id}
           notify={notify}
           onCancel={() => setEditor(null)}
@@ -337,33 +427,137 @@ function WorkersAdminPage({ notify }: Pick<Props, "notify">) {
           <h2>Danh sách công nhân</h2>
           <p>Danh sách tóm tắt, không hiển thị CCCD hay số tài khoản.</p>
         </div>
-        <button className="button button-primary" onClick={() => setEditor({})}>Tạo hồ sơ</button>
+        {canEdit && <button className="button button-primary" onClick={() => setEditor({})}>Tạo hồ sơ</button>}
       </div>
+
+      <div className="filter-bar" role="search" aria-label="Bộ lọc danh sách công nhân">
+        <input
+          type="search"
+          aria-label="Tìm theo họ tên hoặc số điện thoại"
+          placeholder="Tìm theo họ tên hoặc SĐT..."
+          maxLength={120}
+          value={listState.filters.search}
+          onChange={(event) => setListState((current) => updateWorkerFilter(current, "search", event.target.value))}
+        />
+        <select
+          aria-label="Lọc theo công ty"
+          value={listState.filters.companyId}
+          onChange={(event) => {
+            const value = event.target.value;
+            setListState((current) => updateWorkerFilter(current, "companyId", value));
+            setDebouncedFilters((current) => ({ ...current, companyId: value }));
+          }}
+        >
+          <option value="">Tất cả công ty</option>
+          {companies.map((company) => (
+            <option key={company.id} value={company.id}>{company.name}</option>
+          ))}
+        </select>
+        <input
+          type="text"
+          aria-label="Lọc theo trung tâm"
+          placeholder="Lọc theo trung tâm..."
+          maxLength={160}
+          value={listState.filters.centerName}
+          onChange={(event) => setListState((current) => updateWorkerFilter(current, "centerName", event.target.value))}
+        />
+        {showSaleFilter && (
+          <select
+            aria-label="Lọc theo Sale phụ trách"
+            value={listState.filters.saleUserId}
+            onChange={(event) => {
+              const value = event.target.value;
+              setListState((current) => updateWorkerFilter(current, "saleUserId", value));
+              setDebouncedFilters((current) => ({ ...current, saleUserId: value }));
+            }}
+          >
+            <option value="">Tất cả Sale phụ trách</option>
+            {sales.map((sale) => (
+              <option key={sale.id} value={sale.id}>{sale.fullName} ({sale.email})</option>
+            ))}
+          </select>
+        )}
+        <button
+          type="button"
+          className="button button-quiet"
+          disabled={!hasFilters}
+          onClick={() => {
+            setListState((current) => resetWorkerFilters(current));
+            setDebouncedFilters({ ...emptyWorkerFilters });
+          }}
+        >
+          Xóa bộ lọc
+        </button>
+      </div>
+
       <div className="table-wrap">
         <table>
-          <thead><tr><th>Họ tên</th><th>Ngày sinh</th><th>Điện thoại</th><th>Trung tâm</th><th>Công ty</th><th></th></tr></thead>
+          <thead>
+            <tr>
+              <th>Họ tên</th>
+              <th>Ngày sinh</th>
+              <th>Điện thoại</th>
+              <th>Trung tâm</th>
+              <th>Công ty</th>
+              {showSaleFilter && <th>Sale phụ trách</th>}
+              {(canEdit || canDelete) && <th></th>}
+            </tr>
+          </thead>
           <tbody>
-            {data?.items.map((worker) => (
-              <tr key={worker.id}>
-                <td>{worker.fullName}</td>
-                <td>{worker.dateOfBirth}</td>
-                <td>{worker.phone}</td>
-                <td>{worker.centerName}</td>
-                <td>{worker.companyName}</td>
-                <td>
-                  <button className="button button-quiet" onClick={() => setEditor({ id: worker.id })}>Sửa</button>{" "}
-                  <button className="button button-danger" onClick={() => void remove(worker)}>Xóa</button>
-                </td>
-              </tr>
-            ))}
+            {!loading &&
+              data?.items.map((worker) => (
+                <tr key={worker.id}>
+                  <td>{worker.fullName}</td>
+                  <td>{worker.dateOfBirth}</td>
+                  <td>{worker.phone}</td>
+                  <td>{worker.centerName}</td>
+                  <td>{worker.companyName}</td>
+                  {showSaleFilter && <td>{worker.saleFullName ?? "Chưa phân công"}</td>}
+                  {(canEdit || canDelete) && (
+                    <td>
+                      {canEdit && <button className="button button-quiet" onClick={() => setEditor({ id: worker.id })}>Sửa</button>}
+                      {canEdit && canDelete && " "}
+                      {canDelete && <button className="button button-danger" onClick={() => void remove(worker)}>Xóa</button>}
+                    </td>
+                  )}
+                </tr>
+              ))}
           </tbody>
         </table>
-        {data && data.items.length === 0 && <div className="empty-state">Chưa có hồ sơ công nhân.</div>}
+        {tableStatus.kind !== "rows" && <div className="empty-state" role="status">{tableStatus.message}</div>}
       </div>
-      <div className="admin-actions">
-        <button className="button button-quiet" disabled={page <= 1} onClick={() => setPage(page - 1)}>Trước</button>
-        <span>Trang {page}/{totalPages}</span>
-        <button className="button button-quiet" disabled={page >= totalPages} onClick={() => setPage(page + 1)}>Sau</button>
+
+      <div className="pagination-bar" aria-label="Phân trang danh sách công nhân">
+        <span>{formatPaginationSummary(data?.pagination)}</span>
+        <div className="pagination-controls">
+          <select
+            aria-label="Số hồ sơ mỗi trang"
+            value={listState.pageSize}
+            onChange={(event) =>
+              setListState((current) => updateWorkerPageSize(current, Number(event.target.value) as WorkerPageSize))
+            }
+          >
+            {PAGE_SIZE_OPTIONS.map((size) => (
+              <option key={size} value={size}>{size} hồ sơ/trang</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="button button-quiet"
+            disabled={loading || listState.page <= 1}
+            onClick={() => setListState((current) => updateWorkerPage(current, current.page - 1, totalPages))}
+          >
+            Trang trước
+          </button>
+          <button
+            type="button"
+            className="button button-quiet"
+            disabled={loading || listState.page >= totalPages}
+            onClick={() => setListState((current) => updateWorkerPage(current, current.page + 1, totalPages))}
+          >
+            Trang sau
+          </button>
+        </div>
       </div>
     </section>
   );
@@ -469,9 +663,27 @@ function OverviewPage({ notify }: Pick<Props, "notify">) {
   );
 }
 
-export function AdminPanel({ view, currentUserId, notify }: Props) {
+export function AdminPanel({
+  view,
+  currentUserId,
+  role = "admin",
+  hasWorkerListGrant = true,
+  canEdit = true,
+  canDelete = true,
+  notify,
+}: Props) {
   if (view === "dashboard") return <OverviewPage notify={notify} />;
   if (view === "accounts") return <AccountsAndPermissions currentUserId={currentUserId} notify={notify} />;
-  if (view === "workers") return <WorkersAdminPage notify={notify} />;
+  if (view === "workers") {
+    return (
+      <WorkersAdminPage
+        role={role}
+        hasWorkerListGrant={hasWorkerListGrant}
+        canEdit={canEdit}
+        canDelete={canDelete}
+        notify={notify}
+      />
+    );
+  }
   return <AuditPage notify={notify} />;
 }

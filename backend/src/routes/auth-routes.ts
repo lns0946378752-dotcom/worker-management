@@ -45,9 +45,20 @@ router.post("/register", validateBody(registerSchema), register);
  *   post:
  *     summary: Sign in and receive a JWT access token
  *     tags: [Authentication]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [email, password]
+ *             properties:
+ *               email: { type: string, format: email }
+ *               password: { type: string, minLength: 1 }
  *     responses:
  *       200: { description: Access token and public user profile }
  *       401: { description: Invalid credentials }
+ *       403: { description: Account is not approved or disabled }
  */
 router.post("/login", loginLimit, validateBody(loginSchema), login);
 router.get("/me", authenticate, currentUser);
