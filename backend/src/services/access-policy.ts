@@ -16,9 +16,11 @@ export type AccessContext = {
 export type WorkerRecordScope = {
   companyId?: string | null;
   saleUserId?: string | null;
+  nvvpUserId?: string | null;
 };
 
-export type WorkerListScope = { saleUserId: string } | null;
+export type WorkerListMode = "mine" | "all";
+export type WorkerListScope = { saleUserId: string } | { nvvpUserId: string } | null;
 
 /** Everything the backend needs to authorize one request, always loaded fresh from the database. */
 export type AccessState = AccountSnapshot &
@@ -75,28 +77,62 @@ function isAssignedSale(account: AccountSnapshot, target?: WorkerRecordScope | n
   return account.id.toLowerCase() === target.saleUserId.toLowerCase();
 }
 
-export function canViewWorkerList(account: AccountSnapshot, context: AccessContext = {}): boolean {
+function isAssignedNvvp(account: AccountSnapshot, target?: WorkerRecordScope | null): boolean {
+  if (!isActiveAccount(account) || account.role !== "nvvp") return false;
+  if (!account.id || !target?.nvvpUserId) return false;
+  return account.id.toLowerCase() === target.nvvpUserId.toLowerCase();
+}
+
+export function canViewWorkerList(
+  account: AccountSnapshot,
+  context: AccessContext = {},
+  mode?: WorkerListMode
+): boolean {
   if (!isActiveAccount(account)) return false;
-  if (account.role === "admin" || account.role === "sale") return true;
-  if (account.role === "nvvp") return hasActiveNvvpGrant(account, context);
+  if (account.role === "admin") return true;
+  if (account.role === "sale") return mode !== "all";
+  if (account.role === "nvvp") {
+    if (mode === "all") return hasActiveNvvpGrant(account, context);
+    return true;
+  }
   return false;
 }
 
 /**
  * Determines which worker profiles a caller may list:
- * - Admin & granted NVVP: null (all profiles)
+ * - Admin: null (all profiles)
  * - Sale: { saleUserId: account.id } (only profiles currently assigned to this Sale)
+ * - NVVP without grant: { nvvpUserId: account.id } (personal scope only)
+ * - NVVP with grant:
+ *   - mode === "mine": { nvvpUserId: account.id } (personal list)
+ *   - mode === "all" or omitted: null (global list)
  */
-export function resolveWorkerListScope(account: AccountSnapshot, context: AccessContext = {}): WorkerListScope {
-  if (!canViewWorkerList(account, context)) return { saleUserId: "" };
+export function resolveWorkerListScope(
+  account: AccountSnapshot,
+  context: AccessContext = {},
+  mode?: WorkerListMode
+): WorkerListScope {
+  if (!canViewWorkerList(account, context, mode)) return { saleUserId: "" };
+  if (account.role === "admin") return null;
   if (account.role === "sale") {
     return { saleUserId: (account.id ?? "").toLowerCase() };
   }
-  return null;
+  if (account.role === "nvvp") {
+    if (mode === "mine") {
+      return { nvvpUserId: (account.id ?? "").toLowerCase() };
+    }
+    if (hasActiveNvvpGrant(account, context)) {
+      return null;
+    }
+    return { nvvpUserId: (account.id ?? "").toLowerCase() };
+  }
+  return { saleUserId: "" };
 }
 
 /**
- * Admin and granted NVVP may edit any profile; Sale may only edit profiles currently assigned to them.
+ * Admin and granted NVVP may edit any profile;
+ * Sale may edit profiles assigned to them (sale_user_id);
+ * Ungranted NVVP may edit profiles assigned to them (nvvp_user_id).
  */
 export function canModifyWorker(
   account: AccountSnapshot,
@@ -106,27 +142,39 @@ export function canModifyWorker(
   if (!isActiveAccount(account)) return false;
   if (account.role === "admin" || hasActiveNvvpGrant(account, context)) return true;
   if (account.role === "sale") return isAssignedSale(account, target);
+  if (account.role === "nvvp") return isAssignedNvvp(account, target);
   return false;
 }
 
 /**
- * Admin and granted NVVP may delete any profile; Sale can never delete.
+ * Only Admin may delete worker profiles; Sale and NVVP (with or without grant) can never delete.
  */
-export function canDeleteWorker(account: AccountSnapshot, context: AccessContext = {}): boolean {
-  if (!isActiveAccount(account)) return false;
-  return account.role === "admin" || hasActiveNvvpGrant(account, context);
+export function canDeleteWorker(account: AccountSnapshot): boolean {
+  return isActiveAccount(account) && account.role === "admin";
 }
 
 /**
- * Admin and granted NVVP may list active Sale accounts for filtering and assignment; Sale cannot.
+ * Only Admin and granted NVVP may list active Sale accounts for filtering and assignment;
+ * Sale and ungranted NVVP cannot.
  */
 export function canListAssignableSales(account: AccountSnapshot, context: AccessContext = {}): boolean {
   if (!isActiveAccount(account)) return false;
-  return account.role === "admin" || hasActiveNvvpGrant(account, context);
+  if (account.role === "admin") return true;
+  if (account.role === "nvvp") return hasActiveNvvpGrant(account, context);
+  return false;
 }
 
 /**
- * Admin and granted NVVP may read full details of any profile; Sale may only read profiles assigned to them.
+ * Only Admin may list and assign/transfer NVVP owners.
+ */
+export function canManageNvvpAssignment(account: AccountSnapshot): boolean {
+  return isActiveAccount(account) && account.role === "admin";
+}
+
+/**
+ * Admin and granted NVVP may read full details of any profile;
+ * Sale may read profiles assigned to them (sale_user_id);
+ * Ungranted NVVP may read profiles assigned to them (nvvp_user_id).
  */
 export function canReadWorkerDetail(
   account: AccountSnapshot,
@@ -136,17 +184,16 @@ export function canReadWorkerDetail(
   if (!isActiveAccount(account)) return false;
   if (account.role === "admin" || hasActiveNvvpGrant(account, context)) return true;
   if (account.role === "sale") return isAssignedSale(account, target);
+  if (account.role === "nvvp") return isAssignedNvvp(account, target);
   return false;
 }
 
 /**
- * Admin, Sale, and granted NVVP may create worker profiles; ungranted NVVP cannot.
+ * Admin, Sale, and any approved NVVP (with or without grant) may create worker profiles.
  */
-export function canCreateWorker(account: AccountSnapshot, context: AccessContext = {}): boolean {
+export function canCreateWorker(account: AccountSnapshot): boolean {
   if (!isActiveAccount(account)) return false;
-  if (account.role === "admin" || account.role === "sale") return true;
-  if (account.role === "nvvp") return hasActiveNvvpGrant(account, context);
-  return false;
+  return account.role === "admin" || account.role === "sale" || account.role === "nvvp";
 }
 
 /** Company ids a viewer may list; null means every company. Company scoping no longer exists. */

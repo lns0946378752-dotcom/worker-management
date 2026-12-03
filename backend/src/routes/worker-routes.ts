@@ -5,11 +5,11 @@ import {
   canCreateWorker,
   canDeleteWorker,
   canListAssignableSales,
+  canManageNvvpAssignment,
   canModifyWorker,
   canReadWorkerDetail,
   canViewWorkerList,
   resolveWorkerListScope,
-  type AccessState,
   type WorkerListScope,
   type WorkerRecordScope,
 } from "../services/access-policy.js";
@@ -28,6 +28,9 @@ export type WorkerListFilters = {
   companyId?: string;
   centerName?: string;
   saleUserId?: string;
+  nvvpUserId?: string;
+  unassigned?: boolean;
+  createdDate?: string;
 };
 
 export type IdCardMetadata = {
@@ -45,13 +48,22 @@ export type WorkerIdCardsStatus = {
 export type WorkerService = {
   list(scope: WorkerListScope, page: number, pageSize: number, filters?: WorkerListFilters): Promise<{ items: unknown[]; total: number }>;
   listSales(): Promise<{ id: string; fullName: string; email: string }[]>;
+  listNvvps(): Promise<{ id: string; fullName: string; email: string }[]>;
+  listAssignees(): Promise<{ id: string; fullName: string; email: string; role: "sale" | "nvvp" }[]>;
   getScope(id: string): Promise<WorkerRecordScope | null>;
   getById(id: string): Promise<unknown | null>;
-  create(createdBy: string, input: WorkerProfileInput, saleUserId: string | null): Promise<{ id: string }>;
-  /** saleUserId undefined keeps the stored value; null clears it. */
-  update(id: string, input: WorkerProfileInput, saleUserId: string | null | undefined): Promise<void>;
+  create(createdBy: string, input: WorkerProfileInput, saleUserId: string | null, nvvpUserId?: string | null): Promise<{ id: string }>;
+  /** undefined keeps the stored value; null clears it. */
+  update(
+    id: string,
+    input: WorkerProfileInput,
+    saleUserId: string | null | undefined,
+    nvvpUserId?: string | null | undefined
+  ): Promise<void>;
   /** True only for an existing, approved, non-deleted account whose role is sale. */
   isAssignableSale(userId: string): Promise<boolean>;
+  /** True only for an existing, approved, non-deleted account whose role is nvvp. */
+  isAssignableNvvp(userId: string): Promise<boolean>;
   softDelete(id: string): Promise<void>;
   getIdCardsStatus(workerId: string): Promise<WorkerIdCardsStatus>;
   getIdCardFile(workerId: string, side: IdCardSide): Promise<{ buffer: Buffer; mimeType: IdCardMimeType; sizeBytes: number } | null>;
@@ -71,13 +83,11 @@ function workerId(request: Request): string {
 
 const forbidden = () => new HttpError(403, "Tài khoản của bạn không có quyền thực hiện thao tác này.");
 
-/** Sale always owns their own profiles; Admin and granted NVVP may name an active Sale or leave it unchanged. */
+/** Only Admin and granted NVVP may name an active approved Sale or clear/keep it. */
 async function resolveSaleUserId(
-  auth: AccessState,
   input: WorkerProfileInput,
   service: WorkerService
 ): Promise<string | null | undefined> {
-  if (auth.role === "sale") return auth.id;
   if (input.saleUserId === undefined) return undefined;
   if (input.saleUserId === null) return null;
   const saleUserId = input.saleUserId.toLowerCase();
@@ -86,6 +96,22 @@ async function resolveSaleUserId(
   }
   return saleUserId;
 }
+
+/** Only Admin may name an active approved NVVP or clear/keep it. */
+async function resolveNvvpUserId(
+  input: WorkerProfileInput,
+  service: WorkerService
+): Promise<string | null | undefined> {
+  if (input.nvvpUserId === undefined) return undefined;
+  if (input.nvvpUserId === null) return null;
+  const nvvpUserId = input.nvvpUserId.toLowerCase();
+  if (!(await service.isAssignableNvvp(nvvpUserId))) {
+    throw new HttpError(400, "NVVP phụ trách phải là tài khoản NVVP đã được duyệt và đang hoạt động.");
+  }
+  return nvvpUserId;
+}
+
+const SINGLE_OWNER_ERROR_MESSAGE = "Mỗi hồ sơ chỉ được phân công tối đa một người phụ trách (Sale hoặc NVVP).";
 
 /**
  * @openapi
@@ -121,15 +147,19 @@ export function createWorkerRouter(deps: { authenticate: RequestHandler; service
 
   router.get("/", validateQuery(listQuerySchema), async (request, response) => {
     const auth = request.auth!;
-    if (!canViewWorkerList(auth, auth)) throw forbidden();
+    const { page, pageSize, search, companyId, centerName, saleUserId, nvvpUserId, unassigned, createdDate, scope: requestedScope } =
+      request.validatedQuery as ListQuery;
+    if (!canViewWorkerList(auth, auth, requestedScope)) throw forbidden();
 
-    const { page, pageSize, search, companyId, centerName, saleUserId } = request.validatedQuery as ListQuery;
-    const scope = resolveWorkerListScope(auth, auth);
+    const scope = resolveWorkerListScope(auth, auth, requestedScope);
     const filters: WorkerListFilters = {
       ...(search ? { search } : {}),
       ...(companyId ? { companyId: companyId.toLowerCase() } : {}),
       ...(centerName ? { centerName } : {}),
       ...(scope === null && saleUserId ? { saleUserId: saleUserId.toLowerCase() } : {}),
+      ...(scope === null && nvvpUserId ? { nvvpUserId: nvvpUserId.toLowerCase() } : {}),
+      ...(scope === null && unassigned === true ? { unassigned: true } : {}),
+      ...(createdDate ? { createdDate } : {}),
     };
     const result = await service.list(scope, page, pageSize, filters);
     response.json({
@@ -142,15 +172,71 @@ export function createWorkerRouter(deps: { authenticate: RequestHandler; service
     const auth = request.auth!;
     if (!canListAssignableSales(auth, auth)) throw forbidden();
 
+    response.setHeader("Cache-Control", "private, no-store");
     response.json({ items: await service.listSales() });
+  });
+
+  router.get("/assignees", async (request, response) => {
+    const auth = request.auth!;
+    if (!canListAssignableSales(auth, auth)) throw forbidden();
+
+    response.setHeader("Cache-Control", "private, no-store");
+    response.json({ items: await service.listAssignees() });
+  });
+
+  router.get("/nvvps", async (request, response) => {
+    const auth = request.auth!;
+    if (!canManageNvvpAssignment(auth)) throw forbidden();
+
+    response.setHeader("Cache-Control", "private, no-store");
+    response.json({ items: await service.listNvvps() });
   });
 
   router.post("/", validateBody(workerProfileSchema), async (request, response) => {
     const auth = request.auth!;
-    if (!canCreateWorker(auth, auth)) throw forbidden();
+    if (!canCreateWorker(auth)) throw forbidden();
 
-    const saleUserId = (await resolveSaleUserId(auth, request.body, service)) ?? null;
-    const created = await service.create(auth.id, request.body, saleUserId);
+    if (!canManageNvvpAssignment(auth) && request.body.nvvpUserId !== undefined) {
+      if (auth.role !== "nvvp") {
+        throw forbidden();
+      }
+      if (request.body.nvvpUserId !== null && request.body.nvvpUserId.toLowerCase() !== auth.id.toLowerCase()) {
+        throw forbidden();
+      }
+    }
+
+    let saleUserId: string | null = null;
+    let nvvpUserId: string | null = null;
+
+    if (auth.role === "admin") {
+      if (request.body.saleUserId && request.body.nvvpUserId) {
+        throw new HttpError(400, SINGLE_OWNER_ERROR_MESSAGE);
+      }
+      saleUserId = (await resolveSaleUserId(request.body, service)) ?? null;
+      nvvpUserId = (await resolveNvvpUserId(request.body, service)) ?? null;
+    } else if (auth.role === "sale") {
+      saleUserId = auth.id;
+      nvvpUserId = null;
+    } else if (auth.role === "nvvp") {
+      if (canListAssignableSales(auth, auth)) {
+        if (request.body.saleUserId && request.body.nvvpUserId) {
+          throw new HttpError(400, SINGLE_OWNER_ERROR_MESSAGE);
+        }
+        const resolvedSale = (await resolveSaleUserId(request.body, service)) ?? null;
+        if (resolvedSale) {
+          saleUserId = resolvedSale;
+          nvvpUserId = null;
+        } else {
+          saleUserId = null;
+          nvvpUserId = auth.id;
+        }
+      } else {
+        saleUserId = null;
+        nvvpUserId = auth.id;
+      }
+    }
+
+    const created = await service.create(auth.id, request.body, saleUserId, nvvpUserId);
     response.status(201).json(created);
   });
 
@@ -161,7 +247,7 @@ export function createWorkerRouter(deps: { authenticate: RequestHandler; service
     const id = workerId(request);
     const scope = await service.getScope(id);
     if (!scope) {
-      if (canReadWorkerDetail(auth, auth, { saleUserId: null })) {
+      if (canReadWorkerDetail(auth, auth, { saleUserId: null, nvvpUserId: null })) {
         throw new HttpError(404, "Không tìm thấy hồ sơ người lao động.");
       }
       throw forbidden();
@@ -178,20 +264,56 @@ export function createWorkerRouter(deps: { authenticate: RequestHandler; service
     const id = workerId(request);
     const scope = await service.getScope(id);
     if (!scope) {
-      if (canModifyWorker(auth, auth, { saleUserId: null })) {
+      if (canModifyWorker(auth, auth, { saleUserId: null, nvvpUserId: null })) {
         throw new HttpError(404, "Không tìm thấy hồ sơ người lao động.");
       }
       throw forbidden();
     }
     if (!canModifyWorker(auth, auth, scope)) throw forbidden();
 
-    await service.update(id, request.body, await resolveSaleUserId(auth, request.body, service));
+    if (!canManageNvvpAssignment(auth) && request.body.nvvpUserId !== undefined) {
+      throw forbidden();
+    }
+
+    let saleUserId: string | null | undefined = undefined;
+    let nvvpUserId: string | null | undefined = undefined;
+
+    if (auth.role === "admin") {
+      if (request.body.saleUserId && request.body.nvvpUserId) {
+        throw new HttpError(400, SINGLE_OWNER_ERROR_MESSAGE);
+      }
+      const resolvedSale = await resolveSaleUserId(request.body, service);
+      const resolvedNvvp = await resolveNvvpUserId(request.body, service);
+      if (resolvedSale) {
+        saleUserId = resolvedSale;
+        nvvpUserId = null;
+      } else if (resolvedNvvp) {
+        saleUserId = null;
+        nvvpUserId = resolvedNvvp;
+      } else {
+        saleUserId = resolvedSale;
+        nvvpUserId = resolvedNvvp;
+      }
+    } else if (auth.role === "nvvp" && canListAssignableSales(auth, auth)) {
+      const resolvedSale = await resolveSaleUserId(request.body, service);
+      if (resolvedSale) {
+        // Assigning to a Sale transfers personal ownership away from any current NVVP owner.
+        saleUserId = resolvedSale;
+        nvvpUserId = null;
+      } else {
+        // Sending saleUserId=null or omitting it must NEVER wipe an existing nvvp_user_id.
+        saleUserId = resolvedSale;
+        nvvpUserId = undefined;
+      }
+    }
+
+    await service.update(id, request.body, saleUserId, nvvpUserId);
     response.json({ id });
   });
 
   router.delete("/:id", async (request, response) => {
     const auth = request.auth!;
-    if (!canDeleteWorker(auth, auth)) throw forbidden();
+    if (!canDeleteWorker(auth)) throw forbidden();
 
     const id = workerId(request);
     const scope = await service.getScope(id);

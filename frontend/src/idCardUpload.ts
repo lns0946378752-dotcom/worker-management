@@ -123,32 +123,46 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+export function hasPendingIdCardChanges(
+  slots: Record<IdCardSide, IdCardSlotState>
+): boolean {
+  return ID_CARD_SIDES.some((side) => slots[side].pendingFile !== null);
+}
+
+export function getDisplayedIdCardUrl(slot: IdCardSlotState): string | null {
+  return slot.previewUrl ?? slot.currentUrl;
+}
+
 export async function submitWorkerWithPendingIdCards(options: {
   activeWorkerId?: string;
   slots: Record<IdCardSide, IdCardSlotState>;
+  skipUpdateWorker?: boolean;
   createWorker: () => Promise<string>;
   updateWorker: (workerId: string) => Promise<void>;
   onWorkerCreated: (createdId: string) => void;
   uploadSide: (workerId: string, side: IdCardSide, file: File) => Promise<boolean>;
   notify: (kind: "error" | "success", message: string) => void;
   onAllSucceeded: (wasCreated: boolean) => void;
-}): Promise<{ workerId: string; failedSides: IdCardSide[]; completed: boolean }> {
+}): Promise<{ workerId: string; succeededSides: IdCardSide[]; failedSides: IdCardSide[]; completed: boolean }> {
   const isCreating = !options.activeWorkerId;
   let targetWorkerId = options.activeWorkerId;
 
   if (!targetWorkerId) {
     targetWorkerId = await options.createWorker();
     options.onWorkerCreated(targetWorkerId);
-  } else {
+  } else if (!options.skipUpdateWorker) {
     await options.updateWorker(targetWorkerId);
   }
 
+  const succeededSides: IdCardSide[] = [];
   const failedSides: IdCardSide[] = [];
   for (const side of ID_CARD_SIDES) {
     const pendingFile = options.slots[side].pendingFile;
     if (pendingFile) {
       const ok = await options.uploadSide(targetWorkerId, side, pendingFile);
-      if (!ok) {
+      if (ok) {
+        succeededSides.push(side);
+      } else {
         failedSides.push(side);
       }
     }
@@ -156,18 +170,28 @@ export async function submitWorkerWithPendingIdCards(options: {
 
   if (failedSides.length > 0) {
     const failedLabels = failedSides.map((s) => sideLabel(s)).join(" và ");
-    options.notify(
-      "error",
-      isCreating
-        ? `Đã tạo hồ sơ công nhân thành công, nhưng tải ${failedLabels} thất bại. Bạn có thể bấm thử tải lại ngay bên dưới.`
-        : `Đã cập nhật thông tin hồ sơ, nhưng tải ${failedLabels} thất bại. Bạn có thể bấm thử tải lại ngay bên dưới.`
-    );
-    return { workerId: targetWorkerId, failedSides, completed: false };
+    const succeededLabels = succeededSides.map((s) => sideLabel(s)).join(" và ");
+    let message: string;
+    if (isCreating) {
+      message = succeededSides.length > 0
+        ? `Đã tạo hồ sơ công nhân và lưu ${succeededLabels}, nhưng tải ${failedLabels} thất bại. Vui lòng nhấn Cập nhật để thử lại.`
+        : `Đã tạo hồ sơ công nhân thành công, nhưng tải ${failedLabels} thất bại. Vui lòng nhấn Cập nhật để thử lại.`;
+    } else if (options.skipUpdateWorker) {
+      message = succeededSides.length > 0
+        ? `Đã lưu ${succeededLabels}, nhưng tải ${failedLabels} thất bại. Ảnh cũ của phần lỗi vẫn được giữ nguyên. Vui lòng nhấn Cập nhật để thử lại.`
+        : `Tải ${failedLabels} thất bại. Ảnh cũ vẫn được giữ nguyên. Vui lòng nhấn Cập nhật để thử lại.`;
+    } else {
+      message = succeededSides.length > 0
+        ? `Đã cập nhật thông tin hồ sơ và lưu ${succeededLabels}, nhưng tải ${failedLabels} thất bại. Vui lòng nhấn Cập nhật để thử lại.`
+        : `Đã cập nhật thông tin hồ sơ, nhưng tải ${failedLabels} thất bại. Vui lòng nhấn Cập nhật để thử lại.`;
+    }
+    options.notify("error", message);
+    return { workerId: targetWorkerId, succeededSides, failedSides, completed: false };
   }
 
   options.notify("success", isCreating ? "Đã tạo hồ sơ công nhân." : "Đã cập nhật hồ sơ.");
   options.onAllSucceeded(isCreating);
-  return { workerId: targetWorkerId, failedSides: [], completed: true };
+  return { workerId: targetWorkerId, succeededSides, failedSides: [], completed: true };
 }
 
 

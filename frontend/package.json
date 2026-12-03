@@ -8,7 +8,7 @@
     "dev:test": "vite --mode test --port 5174 --strictPort",
     "build": "tsc -b && vite build",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/session.test.ts src/workerValidation.test.ts src/workerListState.test.ts src/idCardUpload.test.ts",
+    "test": "tsx --test src/session.test.ts src/workerValidation.test.ts src/workerListState.test.ts src/accountListState.test.ts src/idCardUpload.test.ts src/formNavigation.test.ts",
     "lint": "eslint src"
   },
   "dependencies": {

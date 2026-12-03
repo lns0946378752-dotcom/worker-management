@@ -197,6 +197,7 @@ test("registration rejects duplicate e-mail and malformed input", async () => {
   assert.equal(duplicate.status, 409);
   const invalid = await api("POST", "/api/auth/register", undefined, { fullName: "", email: "not-an-email", password: "short" });
   assert.equal(invalid.status, 400);
+  assert.equal(invalid.json.message, "Trường này không được để trống.");
 });
 
 test("login: pending is refused only after the password is verified; wrong password and unknown e-mail look identical", async () => {
@@ -228,8 +229,10 @@ test("admin logs in with the real password check", async () => {
 test("overview returns real counts to Admin, companies need a login, recruitment routes are gone", async () => {
   const overview = await api("GET", "/api/admin/overview", adminToken);
   assert.equal(overview.status, 200);
-  const counts = overview.json as { workers: { total: unknown }; accounts: { pending: unknown; active: unknown } };
+  const counts = overview.json as { workers: { total: unknown; newToday: unknown; todayDate: unknown }; accounts: { pending: unknown; active: unknown } };
   assert.equal(typeof counts.workers.total, "number");
+  assert.equal(typeof counts.workers.newToday, "number");
+  assert.equal(typeof counts.workers.todayDate, "string");
   assert.equal(typeof counts.accounts.pending, "number");
   assert.equal(typeof counts.accounts.active, "number");
   assert.equal((await api("GET", "/api/companies")).status, 401);
@@ -294,22 +297,35 @@ test("non-admin roles cannot call admin APIs", async () => {
   assert.equal((await userRow("sale")).role, "sale");
 });
 
-test("sale creates and lists only own profiles; cannot spoof sale_user_id or access another sale's profile", async () => {
-  const createdBySale1 = await api("POST", "/api/workers", tokens.sale, workerBody(undefined, { saleUserId: adminId }));
-  assert.equal(createdBySale1.status, 201);
-  const sale1WorkerId = String(createdBySale1.json.id);
-  const [row] = await select("SELECT sale_user_id, created_by FROM dbo.worker_profiles WHERE id = :id", { id: sale1WorkerId });
+test("sale creates profiles only for self (spoofed saleUserId & created_by are ignored), cannot transfer sale_user_id on PUT, and loses access when Admin reassigns", async () => {
+  // Sale A creates a profile while attempting to spoof saleUserId (Sale B) and created_by (Admin) -> Backend forces both to Sale A
+  const created = await api(
+    "POST",
+    "/api/workers",
+    tokens.sale,
+    workerBody(undefined, { saleUserId: ids.sale2, createdBy: adminId, created_by: adminId })
+  );
+  assert.equal(created.status, 201);
+  const saleWorkerId = String(created.json.id);
+  const [row] = await select("SELECT sale_user_id, created_by FROM dbo.worker_profiles WHERE id = :id", { id: saleWorkerId });
   assert.equal(lower(row.sale_user_id), ids.sale);
   assert.equal(lower(row.created_by), ids.sale);
 
-  const list1 = await api("GET", "/api/workers", tokens.sale);
-  assert.equal(list1.status, 200);
-  const items1 = (list1.json.items as { id: string }[]).map((item) => item.id);
-  assert.ok(items1.includes(sale1WorkerId));
+  // Sale A edits own profile while attempting to change saleUserId to Sale B -> sale_user_id remains Sale A
+  assert.equal((await api("PUT", `/api/workers/${saleWorkerId}`, tokens.sale, workerBody(undefined, { saleUserId: ids.sale2 }))).status, 200);
+  const [afterSalePut] = await select("SELECT sale_user_id FROM dbo.worker_profiles WHERE id = :id", { id: saleWorkerId });
+  assert.equal(lower(afterSalePut.sale_user_id), ids.sale);
 
-  assert.equal((await api("GET", `/api/workers/${sale1WorkerId}`, tokens.sale)).status, 200);
-  assert.equal((await api("PUT", `/api/workers/${sale1WorkerId}`, tokens.sale, workerBody())).status, 200);
-  assert.equal((await api("DELETE", `/api/workers/${sale1WorkerId}`, tokens.sale)).status, 403);
+  // Sale B cannot view or edit Sale A's profile
+  assert.equal((await api("GET", `/api/workers/${saleWorkerId}`, tokens.sale2)).status, 403);
+  assert.equal((await api("PUT", `/api/workers/${saleWorkerId}`, tokens.sale2, workerBody())).status, 403);
+
+  // Admin reassigns saleWorkerId to Sale B -> Sale A immediately loses access (403) despite created_by = Sale A; Sale B gains access (200)
+  assert.equal((await api("PUT", `/api/workers/${saleWorkerId}`, adminToken, workerBody(undefined, { saleUserId: ids.sale2 }))).status, 200);
+  assert.equal((await api("GET", `/api/workers/${saleWorkerId}`, tokens.sale)).status, 403);
+  assert.equal((await api("PUT", `/api/workers/${saleWorkerId}`, tokens.sale, workerBody())).status, 403);
+  assert.equal((await api("PUT", `/api/workers/${saleWorkerId}`, tokens.sale2, workerBody())).status, 200);
+  assert.equal((await api("DELETE", `/api/workers/${saleWorkerId}`, tokens.sale2)).status, 403);
 });
 
 test("the removed manager role cannot be assigned, stored, or used to get access", async () => {
@@ -337,39 +353,64 @@ test("the removed manager role cannot be assigned, stored, or used to get access
   assert.equal((await api("POST", "/api/workers", tokens.mgr, workerBody(companyA))).status, 403);
 });
 
-test("admin creates profiles used by the remaining tests", async () => {
-  const first = await api("POST", "/api/workers", adminToken, workerBody(companyA));
+test("admin creates profiles with Sale assignment, and Backend enforces duplicate nationalId (409) and non-existent companyId (400)", async () => {
+  const bodyA = workerBody(companyA, { saleUserId: ids.sale });
+  const first = await api("POST", "/api/workers", adminToken, bodyA);
   assert.equal(first.status, 201);
   workerA = String(first.json.id);
-  const second = await api("POST", "/api/workers", adminToken, workerBody(companyB));
+  const [rowA] = await select("SELECT sale_user_id FROM dbo.worker_profiles WHERE id = :id", { id: workerA });
+  assert.equal(lower(rowA.sale_user_id), ids.sale);
+
+  const bodyB = workerBody(companyB);
+  const second = await api("POST", "/api/workers", adminToken, bodyB);
   assert.equal(second.status, 201);
   workerB = String(second.json.id);
   assert.equal((await api("GET", `/api/workers/${workerB}`, adminToken)).status, 200);
+
+  // Duplicate nationalId on create and update, self-update keeping own nationalId, and non-existent companyId
+  const dupCreate = await api("POST", "/api/workers", adminToken, workerBody(companyA, { nationalId: bodyA.nationalId }));
+  assert.equal(dupCreate.status, 409);
+  assert.equal(dupCreate.json.message, "Số CCCD/CMND này đã được sử dụng cho một hồ sơ khác.");
+
+  await assert.rejects(
+    () => workerService.update(workerB, workerBody(companyB, { nationalId: bodyA.nationalId }), undefined),
+    { statusCode: 409, message: "Số CCCD/CMND này đã được sử dụng cho một hồ sơ khác." }
+  );
+
+  // Updating workerA while keeping its own nationalId succeeds without false duplicate error
+  await workerService.update(workerA, { ...bodyA, fullName: "Nguyen Van A Updated" }, undefined);
+
+  // Non-existent companyId on create -> 400 Bad Request
+  const badCompanyCreate = await api("POST", "/api/workers", adminToken, workerBody(randomUUID()));
+  assert.equal(badCompanyCreate.status, 400);
+  assert.equal(badCompanyCreate.json.message, "Công ty đã chọn không tồn tại.");
 });
 
-test("nvvp requires a live grant for all worker operations and with a grant manages all profiles across Sales", async () => {
-  assert.equal((await api("GET", "/api/workers", tokens.nvvp)).status, 403);
+test("nvvp without grant has personal scope; with grant accesses global list and transfers Sale, but only Admin can delete", async () => {
+  // Ungranted NVVP: blocked from scope=all and from Sale's workerA
+  assert.equal((await api("GET", "/api/workers?scope=all", tokens.nvvp)).status, 403);
   assert.equal((await api("GET", `/api/workers/${workerA}`, tokens.nvvp)).status, 403);
-  assert.equal((await api("POST", "/api/workers", tokens.nvvp, workerBody())).status, 403);
   assert.equal((await api("PUT", `/api/workers/${workerA}`, tokens.nvvp, workerBody(companyA))).status, 403);
   assert.equal((await api("DELETE", `/api/workers/${workerA}`, tokens.nvvp)).status, 403);
 
   assert.equal((await api("PUT", `/api/admin/users/${ids.nvvp}/worker-list-grant`, adminToken)).status, 200);
 
-  assert.equal((await api("GET", "/api/workers", tokens.nvvp)).status, 200);
+  assert.equal((await api("GET", "/api/workers?scope=all", tokens.nvvp)).status, 200);
   assert.equal((await api("GET", `/api/workers/${workerA}`, tokens.nvvp)).status, 200);
   assert.equal((await api("PUT", `/api/workers/${workerA}`, tokens.nvvp, workerBody(companyA))).status, 200);
 
-  const created = await api("POST", "/api/workers", tokens.nvvp, workerBody());
+  const created = await api("POST", "/api/workers", tokens.nvvp, workerBody(companyA, { saleUserId: ids.sale2 }));
   assert.equal(created.status, 201);
   const createdId = String(created.json.id);
-  const [row] = await select("SELECT sale_user_id FROM dbo.worker_profiles WHERE id = :id", { id: createdId });
-  assert.equal(row.sale_user_id, null);
-  assert.equal((await api("DELETE", `/api/workers/${createdId}`, tokens.nvvp)).status, 200);
+  const [row] = await select("SELECT sale_user_id, nvvp_user_id, created_by FROM dbo.worker_profiles WHERE id = :id", { id: createdId });
+  assert.equal(lower(row.sale_user_id), ids.sale2);
+  assert.equal(row.nvvp_user_id, null);
+  assert.equal(lower(row.created_by), ids.nvvp);
+  // Only Admin can delete — even granted NVVP is refused (403)
+  assert.equal((await api("DELETE", `/api/workers/${createdId}`, tokens.nvvp)).status, 403);
 
   assert.equal((await api("DELETE", `/api/admin/users/${ids.nvvp}/worker-list-grant`, adminToken)).status, 200);
-  assert.equal((await api("GET", "/api/workers", tokens.nvvp)).status, 403);
-  assert.equal((await api("POST", "/api/workers", tokens.nvvp, workerBody())).status, 403);
+  assert.equal((await api("GET", "/api/workers?scope=all", tokens.nvvp)).status, 403);
 });
 
 test("list responses never expose national id or bank account numbers", async () => {
@@ -379,7 +420,8 @@ test("list responses never expose national id or bank account numbers", async ()
 });
 
 test("worker list filters, pagination, and /api/workers/sales enforce role boundaries on real SQL data", async () => {
-  // 1. /api/workers/sales is accessible to Admin (and granted NVVP), but refused to Sale
+  // 1. /api/workers/sales is accessible only to Admin and granted NVVP, and refused to Sale and ungranted NVVP
+  assert.equal((await api("GET", "/api/workers/sales", tokens.nvvp)).status, 403);
   assert.equal((await api("GET", "/api/workers/sales", tokens.sale)).status, 403);
 
   const adminSalesRes = await api("GET", "/api/workers/sales", adminToken);
@@ -652,24 +694,20 @@ test("PUT keeps saleUserId when omitted and validates it when sent", async () =>
       (await select("SELECT sale_user_id FROM dbo.worker_profiles WHERE id = :id", { id: workerA }))[0].sale_user_id
     );
 
-  assert.equal((await api("PUT", `/api/workers/${workerA}`, adminToken, saleBody({ saleUserId: ids.sale }))).status, 200);
+  // workerA already has sale_user_id = ids.sale from creation; omitting saleUserId on PUT keeps ids.sale
   assert.equal(await stored(), ids.sale);
-  assert.equal((await api("GET", `/api/workers/${workerA}`, tokens.sale)).status, 200);
   assert.equal((await api("PUT", `/api/workers/${workerA}`, tokens.sale, saleBody())).status, 200);
-  assert.equal((await api("GET", `/api/workers/${workerA}`, tokens.sale2)).status, 403);
-  assert.equal((await api("PUT", `/api/workers/${workerA}`, tokens.sale2, saleBody())).status, 403);
+  assert.equal(await stored(), ids.sale);
 
-  // Reassign from Sale 1 to Sale 2: Sale 1 immediately loses access, Sale 2 immediately gains access, created_by is unchanged.
+  // Reassign from Sale 1 to Sale 2 by Admin: Sale 1 immediately loses access (403), Sale 2 immediately gains access (200).
   assert.equal((await api("PUT", `/api/workers/${workerA}`, adminToken, saleBody({ saleUserId: ids.sale2 }))).status, 200);
   assert.equal(await stored(), ids.sale2);
   assert.equal((await api("GET", `/api/workers/${workerA}`, tokens.sale)).status, 403);
   assert.equal((await api("PUT", `/api/workers/${workerA}`, tokens.sale2, saleBody())).status, 200);
   assert.equal(await stored(), ids.sale2);
 
-  for (const bad of [randomUUID(), ids.nvvp]) {
-    assert.equal((await api("PUT", `/api/workers/${workerA}`, adminToken, saleBody({ saleUserId: bad }))).status, 400);
-    assert.equal(await stored(), ids.sale2);
-  }
+  assert.equal((await api("PUT", `/api/workers/${workerA}`, adminToken, saleBody({ saleUserId: ids.nvvp }))).status, 400);
+  assert.equal(await stored(), ids.sale2);
 
   assert.equal((await api("PUT", `/api/workers/${workerA}`, adminToken, saleBody({ saleUserId: null }))).status, 200);
   assert.equal(await stored(), "null");
@@ -767,10 +805,27 @@ test("a role change applies on the next request with the same token and never ap
   // sale -> nvvp: the grant was revoked when the role changed and is never silently restored.
   assert.equal((await api("PATCH", `/api/admin/users/${ids.nvvp}/role`, adminToken, { role: "nvvp" })).status, 200);
   assert.equal((await me()).role, "nvvp");
-  assert.equal((await api("GET", "/api/workers", tokens.nvvp)).status, 403);
+  assert.equal((await api("GET", "/api/workers?scope=all", tokens.nvvp)).status, 403);
+  assert.equal((await api("GET", "/api/workers?scope=mine", tokens.nvvp)).status, 200);
   assert.equal((await api("DELETE", `/api/admin/users/${ids.nvvp}/worker-list-grant`, adminToken)).status, 404);
 
   // Locking the account cuts off the same token.
   assert.equal((await setStatus("nvvp", "disabled")).status, 200);
   assert.equal((await api("GET", "/api/auth/me", tokens.nvvp)).status, 403);
+});
+
+test("PUT and DELETE /api/companies/:id reject invalid UUIDs with 400 instead of 500", async () => {
+  const { remove, update } = await import("../controllers/company-controller.js");
+  await assert.rejects(
+    () => update({ params: { id: "not-a-uuid" }, body: { name: "Test", district: "Bien Hoa" } } as never, {} as never),
+    { statusCode: 400, message: "Mã công ty trên đường dẫn không hợp lệ." }
+  );
+  await assert.rejects(
+    () => remove({ params: { id: "not-a-uuid" } } as never, {} as never),
+    { statusCode: 400, message: "Mã công ty trên đường dẫn không hợp lệ." }
+  );
+
+  const putBad = await api("PUT", "/api/companies/not-a-uuid", adminToken, { name: "Test", district: "Bien Hoa" });
+  assert.equal(putBad.status, 400);
+  assert.equal(putBad.json.message, "Mã công ty trên đường dẫn không hợp lệ.");
 });

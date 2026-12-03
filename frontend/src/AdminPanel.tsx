@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   api,
@@ -6,43 +6,89 @@ import {
   type AccountStatus,
   type AdminOverview,
   type AdminUser,
+  type AssigneeOption,
   type AuditLogEntry,
   type Company,
   type PageResult,
   type Role,
-  type SaleOption,
   type WorkerSummary,
 } from "./api";
+import {
+  ACCOUNT_FILTER_OPTIONS,
+  APPROVAL_ROLES,
+  ASSIGNABLE_ROLES,
+  NVVP_GRANT_DESCRIPTION,
+  computeAccountEditPlan,
+  filterAccounts,
+  isSelfAccount,
+  isValidApprovalRole,
+  removeRoleDraft,
+  resolveAccountsTableStatus,
+  resolveApprovalRoleDraft,
+  resolveEditableRoleDraft,
+  type AccountFilterValue,
+  type AssignableRole,
+} from "./accountListState";
+import { useAssigneePopoverPosition } from "./AssigneePicker";
 import { WorkerForm } from "./WorkerForm";
+import { deduplicateAssigneeGroups } from "./workerValidation";
 import {
   PAGE_SIZE_OPTIONS,
+  applyCreatedDateModeChange,
   canFilterBySale,
   clampPageAfterLoad,
   createInitialWorkerListState,
-  emptyWorkerFilters,
-  formatPaginationSummary,
+  describeDataLoadError,
+  encodeAssigneeFilter,
+  formatAssigneeFilterLabel,
+  formatPaginationStatus,
+  formatVietnamDisplayDate,
+  formatWorkerAssignee,
+  getVietnamTodayDateString,
   hasActiveWorkerFilters,
+  isLatestWorkerListRequest,
   resetWorkerFilters,
+  resolveCreatedDateFilterMode,
   resolveWorkersTableStatus,
+  serializeWorkerListQuery,
+  shouldApplyDebouncedSearch,
   toWorkerListQuery,
+  updateWorkerAssigneeFilter,
   updateWorkerFilter,
   updateWorkerPage,
   updateWorkerPageSize,
-  type WorkerFilterValues,
+  type CreatedDateFilterMode,
+  type WorkerListScopeMode,
   type WorkerPageSize,
 } from "./workerListState";
 
-export type AdminView = "dashboard" | "accounts" | "workers" | "audit";
+export type AdminView = "dashboard" | "accounts" | "workers" | "workers-all" | "audit";
+export type DashboardDestination = "workers" | "accounts" | "companies";
+export type DashboardNavigateOptions = { createdDate?: string };
 
 type UsersData = ReturnType<typeof useAdminUsers>;
 
 type Props = {
   view: AdminView;
   currentUserId: string;
+  currentUser?: { id: string; fullName: string; email: string };
   role?: Role;
   hasWorkerListGrant?: boolean;
   canEdit?: boolean;
   canDelete?: boolean;
+  initialCreatedDate?: string;
+  initialAssignees?: AssigneeOption[];
+  initialAssigneeFilterOpen?: boolean;
+  initialListError?: string | null;
+  initialAssigneesError?: string | null;
+  initialOverview?: AdminOverview | null;
+  initialOverviewError?: string | null;
+  initialUsers?: AdminUser[] | null;
+  initialUsersError?: string | null;
+  initialAccountFilter?: AccountFilterValue;
+  initialEditingUserId?: string | null;
+  onClearCreatedDate?: () => void;
+  onNavigate?: (destination: DashboardDestination, options?: DashboardNavigateOptions) => void;
   notify: (kind: "error" | "success", message: string) => void;
 };
 
@@ -63,368 +109,961 @@ const statusLabels: Record<AccountStatus, string> = {
   disabled: "Vô hiệu hóa",
 };
 
-const assignableRoles = ["sale", "nvvp"] as const;
-const approvalRoles = ["admin", "sale", "nvvp"] as const;
-
 const formatDate = (value: string | null) => (value ? new Date(value).toLocaleString("vi-VN") : "");
 
-function useAdminUsers(notify: Props["notify"]) {
-  const [users, setUsers] = useState<AdminUser[]>([]);
-  const [loading, setLoading] = useState(true);
+function useAdminUsers(
+  notify: Props["notify"],
+  options?: { initialUsers?: AdminUser[] | null; initialUsersError?: string | null }
+) {
+  const hasInitialUsers = options?.initialUsers !== undefined && options?.initialUsers !== null;
+  const hasInitialError = Boolean(options?.initialUsersError);
+  const [users, setUsers] = useState<AdminUser[]>(hasInitialUsers ? options.initialUsers! : []);
+  const [loading, setLoading] = useState(!hasInitialUsers && !hasInitialError);
+  const [loadError, setLoadError] = useState<string | null>(options?.initialUsersError ?? null);
+  const requestSeqRef = useRef(0);
+  const activeControllerRef = useRef<AbortController | null>(null);
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (): Promise<boolean> => {
+    activeControllerRef.current?.abort();
+    const controller = new AbortController();
+    activeControllerRef.current = controller;
+    const requestId = ++requestSeqRef.current;
+
     setLoading(true);
+    setLoadError(null);
     try {
-      const response = await api.get<{ items: AdminUser[] }>("/admin/users");
-      setUsers(response.data.items);
+      const response = await api.get<{ items: AdminUser[] }>("/admin/users", { signal: controller.signal });
+      if (!isLatestWorkerListRequest(requestId, requestSeqRef.current, controller.signal.aborted)) return false;
+      setUsers(Array.isArray(response.data?.items) ? response.data.items : []);
+      setLoadError(null);
+      return true;
     } catch (error) {
-      notify("error", getErrorMessage(error));
+      const isCanceled =
+        controller.signal.aborted ||
+        (typeof error === "object" && error !== null && "code" in error && (error as { code?: string }).code === "ERR_CANCELED");
+      if (!isLatestWorkerListRequest(requestId, requestSeqRef.current, isCanceled)) return false;
+      const message = describeDataLoadError(error, "danh sách tài khoản");
+      setUsers([]);
+      setLoadError(message);
+      notify("error", message);
+      return false;
     } finally {
-      setLoading(false);
+      if (requestSeqRef.current === requestId) {
+        setLoading(false);
+      }
     }
   }, [notify]);
 
   useEffect(() => {
     void reload();
+    return () => {
+      activeControllerRef.current?.abort();
+    };
   }, [reload]);
 
-  return { users, loading, reload };
+  return { users, loading, loadError, reload };
 }
 
-function AccountsPage({ currentUserId, notify, users, loading, reload }: Pick<Props, "currentUserId" | "notify"> & UsersData) {
-  const [filter, setFilter] = useState<"" | AccountStatus>("");
+function AccountsManagementPage({
+  currentUserId,
+  notify,
+  users,
+  loading,
+  loadError,
+  reload,
+  initialAccountFilter = "active",
+  initialEditingUserId = null,
+}: Pick<Props, "currentUserId" | "notify" | "initialAccountFilter" | "initialEditingUserId"> & UsersData) {
+  const [filter, setFilter] = useState<AccountFilterValue>(initialAccountFilter);
+  const [search, setSearch] = useState("");
   const [roleDraft, setRoleDraft] = useState<Record<string, string>>({});
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState(false);
 
-  async function run(userId: string, action: () => Promise<unknown>, success: string) {
-    setBusyId(userId);
+  const [editingUserId, setEditingUserId] = useState<string | null>(initialEditingUserId);
+  const editingUser = users.find((user) => user.id === editingUserId && !user.deletedAt) ?? null;
+  const [editRoleDraft, setEditRoleDraft] = useState<"" | AssignableRole>(() =>
+    resolveEditableRoleDraft(editingUser?.role)
+  );
+  const [editGrantDraft, setEditGrantDraft] = useState<boolean>(() =>
+    editingUser?.role === "nvvp" ? Boolean(editingUser.hasWorkerListGrant) : false
+  );
+
+  useEffect(() => {
+    if (!editingUser) return;
+    setEditRoleDraft(resolveEditableRoleDraft(editingUser.role));
+    setEditGrantDraft(editingUser.role === "nvvp" ? Boolean(editingUser.hasWorkerListGrant) : false);
+  }, [editingUser]);
+
+  useEffect(() => {
+    if (!editingUser) return;
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape" && !busyAction) {
+        setEditingUserId(null);
+      }
+    }
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [editingUser, busyAction]);
+
+  async function runAccountAction(
+    action: () => Promise<unknown>,
+    success: string,
+    onSucceeded?: () => void
+  ) {
+    if (busyAction) return;
+    setBusyAction(true);
     try {
       await action();
+      onSucceeded?.();
       notify("success", success);
       await reload();
     } catch (error) {
       notify("error", getErrorMessage(error));
     } finally {
-      setBusyId(null);
+      setBusyAction(false);
     }
   }
 
-  function approve(user: AdminUser) {
-    const role = roleDraft[user.id] ?? (user.role !== "user" ? user.role : "");
+  function approveOrReactivate(user: AdminUser, isReactivate: boolean) {
+    const role = resolveApprovalRoleDraft(roleDraft[user.id], user.role);
     if (!role) {
       notify("error", "Hãy chọn vai trò trước khi duyệt tài khoản.");
       return;
     }
-    void run(user.id, () => api.patch(`/admin/users/${user.id}/status`, { status: "approved", role }), "Đã duyệt tài khoản.");
+    const successMsg = isReactivate ? "Đã kích hoạt lại tài khoản." : "Đã duyệt tài khoản.";
+    void runAccountAction(
+      () => api.patch(`/admin/users/${user.id}/status`, { status: "approved", role }),
+      successMsg,
+      () => setRoleDraft((current) => removeRoleDraft(current, user.id))
+    );
   }
 
-  function setStatus(user: AdminUser, status: "rejected" | "disabled") {
-    void run(user.id, () => api.patch(`/admin/users/${user.id}/status`, { status }), status === "rejected" ? "Đã từ chối tài khoản." : "Đã vô hiệu hóa tài khoản.");
+  function rejectAccount(user: AdminUser) {
+    if (!window.confirm(`Từ chối đăng ký tài khoản ${user.email}?`)) return;
+    void runAccountAction(
+      () => api.patch(`/admin/users/${user.id}/status`, { status: "rejected" }),
+      "Đã từ chối tài khoản.",
+      () => setRoleDraft((current) => removeRoleDraft(current, user.id))
+    );
   }
 
-  function remove(user: AdminUser) {
+  function disableAccount(user: AdminUser) {
+    const grantNote =
+      user.role === "nvvp" && user.hasWorkerListGrant
+        ? " Quyền xem Danh sách tổng của tài khoản này cũng sẽ bị thu hồi."
+        : "";
+    if (!window.confirm(`Vô hiệu hóa tài khoản ${user.email}? Tài khoản sẽ không thể đăng nhập cho đến khi được kích hoạt lại.${grantNote}`)) {
+      return;
+    }
+    void runAccountAction(
+      () => api.patch(`/admin/users/${user.id}/status`, { status: "disabled" }),
+      "Đã vô hiệu hóa tài khoản."
+    );
+  }
+
+  function removeAccount(user: AdminUser) {
     if (!window.confirm(`Xóa tài khoản ${user.email}? Lịch sử và dữ liệu liên quan vẫn được giữ lại.`)) return;
-    void run(user.id, () => api.delete(`/admin/users/${user.id}`), "Đã xóa tài khoản.");
+    void runAccountAction(
+      () => api.delete(`/admin/users/${user.id}`),
+      "Đã xóa tài khoản.",
+      () => setRoleDraft((current) => removeRoleDraft(current, user.id))
+    );
   }
 
-  const visible = users.filter((user) => !filter || user.status === filter);
+  function openEditDialog(user: AdminUser) {
+    if (busyAction) return;
+    setEditingUserId(user.id);
+    setEditRoleDraft(resolveEditableRoleDraft(user.role));
+    setEditGrantDraft(user.role === "nvvp" ? Boolean(user.hasWorkerListGrant) : false);
+  }
+
+  function closeEditDialog() {
+    if (busyAction) return;
+    setEditingUserId(null);
+  }
+
+  const editPlan = editingUser
+    ? computeAccountEditPlan(editingUser, { role: editRoleDraft, hasWorkerListGrant: editGrantDraft })
+    : null;
+
+  async function saveEditDialog() {
+    if (!editingUser || !editPlan || !editPlan.canSave || busyAction) return;
+    setBusyAction(true);
+    try {
+      if (editPlan.roleChanged && editRoleDraft) {
+        await api.patch(`/admin/users/${editingUser.id}/role`, { role: editRoleDraft });
+      }
+      if (editPlan.grantAction === "grant") {
+        await api.put(`/admin/users/${editingUser.id}/worker-list-grant`);
+      } else if (editPlan.grantAction === "revoke") {
+        await api.delete(`/admin/users/${editingUser.id}/worker-list-grant`);
+      }
+      setEditingUserId(null);
+      notify("success", "Đã cập nhật phân quyền tài khoản.");
+      await reload();
+    } catch (error) {
+      notify("error", getErrorMessage(error));
+      await reload();
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
+  const visible = filterAccounts(users, { filter, search });
+  const tableStatus = resolveAccountsTableStatus({
+    loading,
+    error: loadError,
+    itemsCount: visible.length,
+  });
 
   return (
     <section className="content">
       <div className="section-heading">
         <div>
           <h2>Quản lý tài khoản & phân quyền</h2>
-          <p>Duyệt hoặc từ chối đăng ký, vô hiệu hóa và xóa tài khoản. Bên dưới là phần gán vai trò và quyền xem danh sách cho NVVP.</p>
+          <p>Duyệt đăng ký, quản lý trạng thái tài khoản, đổi vai trò và cấp/thu hồi quyền xem Danh sách tổng cho NVVP.</p>
         </div>
-        <select aria-label="Lọc theo trạng thái" value={filter} onChange={(event) => setFilter(event.target.value as typeof filter)}>
-          <option value="">Tất cả trạng thái</option>
-          {(Object.keys(statusLabels) as AccountStatus[]).map((status) => (
-            <option key={status} value={status}>{statusLabels[status]}</option>
+      </div>
+
+      <div className="filter-bar" role="search" aria-label="Bộ lọc quản lý tài khoản">
+        <input
+          type="search"
+          aria-label="Tìm tài khoản theo tên hoặc email"
+          placeholder="Tìm theo tên hoặc email..."
+          maxLength={120}
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+        />
+        <select
+          aria-label="Lọc theo trạng thái"
+          value={filter}
+          onChange={(event) => setFilter(event.target.value as AccountFilterValue)}
+        >
+          {ACCOUNT_FILTER_OPTIONS.map((option) => (
+            <option key={option.value} value={option.value}>{option.label}</option>
           ))}
         </select>
       </div>
+
       <div className="table-wrap">
-        <table>
-          <thead><tr><th>Tài khoản</th><th>Vai trò</th><th>Trạng thái</th><th>Ngày đăng ký</th><th>Thao tác</th></tr></thead>
+        <table className="accounts-table">
+          <thead>
+            <tr>
+              <th>Tài khoản</th>
+              <th>Vai trò</th>
+              <th>Trạng thái</th>
+              <th>Ngày đăng ký</th>
+              <th>Thao tác</th>
+            </tr>
+          </thead>
           <tbody>
-            {visible.map((user) => {
-              const isSelf = user.id === currentUserId;
-              const deleted = Boolean(user.deletedAt);
-              const busy = busyId === user.id;
-              return (
-                <tr key={user.id}>
-                  <td>{user.fullName}<small>{user.email}</small></td>
-                  <td>{roleLabel(user.role)}</td>
-                  <td>{deleted ? "Đã xóa" : statusLabels[user.status]}</td>
-                  <td>{formatDate(user.createdAt)}</td>
-                  <td>
-                    {deleted ? null : (
-                      <div className="admin-actions">
-                        {user.status !== "approved" && (
-                          <>
-                            <select
-                              aria-label={`Vai trò khi duyệt ${user.email}`}
-                              value={roleDraft[user.id] ?? (user.role !== "user" ? user.role : "")}
-                              onChange={(event) => setRoleDraft({ ...roleDraft, [user.id]: event.target.value })}
-                            >
-                              <option value="">Chọn vai trò</option>
-                              {approvalRoles.map((role) => <option key={role} value={role}>{roleLabels[role]}</option>)}
-                            </select>
-                            <button className="button button-primary" disabled={busy} onClick={() => approve(user)}>Duyệt</button>
-                          </>
-                        )}
-                        {user.status === "pending" && (
-                          <button className="button button-quiet" disabled={busy} onClick={() => setStatus(user, "rejected")}>Từ chối</button>
-                        )}
-                        {user.status === "approved" && !isSelf && (
-                          <button className="button button-quiet" disabled={busy} onClick={() => setStatus(user, "disabled")}>Vô hiệu hóa</button>
-                        )}
-                        {!isSelf && (
-                          <button className="button button-danger" disabled={busy} onClick={() => remove(user)}>Xóa</button>
-                        )}
-                      </div>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
+            {tableStatus.kind === "rows" &&
+              visible.map((user) => {
+                const isSelf = isSelfAccount(user.id, currentUserId);
+                const deleted = Boolean(user.deletedAt);
+                const hasActions = !deleted && !isSelf;
+                const approvalDraft = resolveApprovalRoleDraft(roleDraft[user.id], user.role);
+                const canDirectReactivate = user.status === "disabled" && isValidApprovalRole(user.role);
+                return (
+                  <tr key={user.id} data-account-id={user.id}>
+                    <td className="accounts-col-user" data-label="Tài khoản">
+                      {user.fullName}
+                      <small>{user.email}</small>
+                    </td>
+                    <td className="accounts-col-role" data-label="Vai trò">
+                      {roleLabel(user.role)}
+                      {!deleted && user.role === "nvvp" && user.hasWorkerListGrant && (
+                        <small className="account-grant-tag">Danh sách tổng</small>
+                      )}
+                    </td>
+                    <td className="accounts-col-status" data-label="Trạng thái">
+                      {deleted ? "Đã xóa" : statusLabels[user.status]}
+                    </td>
+                    <td className="accounts-col-date" data-label="Ngày đăng ký">
+                      {formatDate(user.createdAt)}
+                    </td>
+                    <td className="accounts-col-actions" data-label="Thao tác">
+                      {hasActions ? (
+                        <div className="admin-actions">
+                          {user.status === "pending" && (
+                            <>
+                              <select
+                                aria-label={`Vai trò khi duyệt ${user.email}`}
+                                disabled={busyAction}
+                                value={approvalDraft}
+                                onChange={(event) => setRoleDraft({ ...roleDraft, [user.id]: event.target.value })}
+                              >
+                                <option value="">Chọn vai trò</option>
+                                {APPROVAL_ROLES.map((role) => (
+                                  <option key={role} value={role}>{roleLabels[role]}</option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                className="button button-primary"
+                                disabled={busyAction}
+                                onClick={() => approveOrReactivate(user, false)}
+                              >
+                                Duyệt
+                              </button>
+                              <button
+                                type="button"
+                                className="button button-quiet"
+                                disabled={busyAction}
+                                onClick={() => rejectAccount(user)}
+                              >
+                                Từ chối
+                              </button>
+                            </>
+                          )}
+                          {user.status === "rejected" && (
+                            <>
+                              <select
+                                aria-label={`Vai trò khi duyệt ${user.email}`}
+                                disabled={busyAction}
+                                value={approvalDraft}
+                                onChange={(event) => setRoleDraft({ ...roleDraft, [user.id]: event.target.value })}
+                              >
+                                <option value="">Chọn vai trò</option>
+                                {APPROVAL_ROLES.map((role) => (
+                                  <option key={role} value={role}>{roleLabels[role]}</option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                className="button button-primary"
+                                disabled={busyAction}
+                                onClick={() => approveOrReactivate(user, false)}
+                              >
+                                Duyệt
+                              </button>
+                            </>
+                          )}
+                          {user.status === "disabled" && (
+                            <>
+                              {!canDirectReactivate && (
+                                <select
+                                  aria-label={`Vai trò khi kích hoạt ${user.email}`}
+                                  disabled={busyAction}
+                                  value={approvalDraft}
+                                  onChange={(event) => setRoleDraft({ ...roleDraft, [user.id]: event.target.value })}
+                                >
+                                  <option value="">Chọn vai trò</option>
+                                  {APPROVAL_ROLES.map((role) => (
+                                    <option key={role} value={role}>{roleLabels[role]}</option>
+                                  ))}
+                                </select>
+                              )}
+                              <button
+                                type="button"
+                                className="button button-primary"
+                                disabled={busyAction}
+                                onClick={() => approveOrReactivate(user, true)}
+                              >
+                                Kích hoạt lại
+                              </button>
+                            </>
+                          )}
+                          {user.status === "approved" && (
+                            <>
+                              <button
+                                type="button"
+                                className="button button-quiet"
+                                disabled={busyAction}
+                                onClick={() => openEditDialog(user)}
+                              >
+                                Chỉnh sửa
+                              </button>
+                              <button
+                                type="button"
+                                className="button button-quiet"
+                                disabled={busyAction}
+                                onClick={() => disableAccount(user)}
+                              >
+                                Vô hiệu hóa
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            className="button button-danger"
+                            disabled={busyAction}
+                            onClick={() => removeAccount(user)}
+                          >
+                            Xóa
+                          </button>
+                        </div>
+                      ) : null}
+                    </td>
+                  </tr>
+                );
+              })}
           </tbody>
         </table>
-        {!loading && visible.length === 0 && <div className="empty-state">Không có tài khoản phù hợp.</div>}
-      </div>
-    </section>
-  );
-}
-
-function PermissionsPage({ notify, users, loading, reload }: Pick<Props, "notify"> & UsersData) {
-  const [search, setSearch] = useState("");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [roleDraft, setRoleDraft] = useState<Role | "">("");
-  const [busy, setBusy] = useState(false);
-
-  const selected = users.find((user) => user.id === selectedId && !user.deletedAt) ?? null;
-  const editable = selected?.status === "approved";
-
-  useEffect(() => {
-    setRoleDraft(selected?.role ?? "");
-  }, [selected?.id, selected?.role]);
-
-  const needle = search.trim().toLowerCase();
-  const matches = users
-    .filter((user) => !user.deletedAt)
-    .filter((user) => !needle || user.fullName.toLowerCase().includes(needle) || user.email.toLowerCase().includes(needle));
-
-  async function run(action: () => Promise<unknown>, success: string) {
-    setBusy(true);
-    try {
-      await action();
-      notify("success", success);
-    } catch (error) {
-      notify("error", getErrorMessage(error));
-    } finally {
-      await reload();
-      setBusy(false);
-    }
-  }
-
-  const saveRole = () => selected && roleDraft && run(() => api.patch(`/admin/users/${selected.id}/role`, { role: roleDraft }), "Đã lưu vai trò.");
-
-  const setGrant = (grant: boolean) =>
-    selected &&
-    run(
-      () => (grant ? api.put(`/admin/users/${selected.id}/worker-list-grant`) : api.delete(`/admin/users/${selected.id}/worker-list-grant`)),
-      grant ? "Đã cấp quyền xem danh sách nhân sự." : "Đã thu hồi quyền xem danh sách nhân sự."
-    );
-
-  return (
-    <section className="content">
-      <div className="section-heading">
-        <div>
-          <h3>Phân quyền</h3>
-          <p>Chọn một tài khoản để gán vai trò (Sale hoặc NVVP) và cấp/thu hồi quyền xem danh sách cho NVVP. Chỉ tài khoản đã duyệt mới được phân quyền.</p>
-        </div>
-      </div>
-      <input aria-label="Tìm tài khoản" placeholder="Tìm theo tên hoặc email" value={search} onChange={(event) => setSearch(event.target.value)} />
-      <div className="table-wrap">
-        <table>
-          <thead><tr><th>Tài khoản</th><th>Vai trò</th><th>Trạng thái</th><th></th></tr></thead>
-          <tbody>
-            {matches.map((user) => (
-              <tr key={user.id}>
-                <td>{user.fullName}<small>{user.email}</small></td>
-                <td>{roleLabel(user.role)}</td>
-                <td>{statusLabels[user.status]}</td>
-                <td><button className="button button-quiet" onClick={() => setSelectedId(user.id)}>{user.id === selectedId ? "Đang chọn" : "Chọn"}</button></td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        {!loading && matches.length === 0 && <div className="empty-state">Không tìm thấy tài khoản.</div>}
+        {tableStatus.kind === "error" && (
+          <div className="empty-state empty-state-error" role="alert">{tableStatus.message}</div>
+        )}
+        {(tableStatus.kind === "loading" || tableStatus.kind === "empty") && (
+          <div className="empty-state" role="status">{tableStatus.message}</div>
+        )}
       </div>
 
-      {selected && (
-        <div className="table-wrap" aria-label="Quyền của tài khoản đã chọn">
-          <h3>{selected.fullName} <small>{selected.email}</small></h3>
-          <p>
-            Vai trò hiện tại: <strong>{roleLabel(selected.role)}</strong> · Trạng thái: <strong>{statusLabels[selected.status]}</strong>
-          </p>
-          {!editable && <p role="alert">Tài khoản chưa được duyệt nên chưa thể phân quyền. Hãy duyệt tài khoản ở mục “Quản lý tài khoản” trước.</p>}
-
-          {selected.role === "admin" ? (
-            <p>Tài khoản Admin không được chỉnh vai trò tại đây.</p>
-          ) : (
-            <div className="admin-actions">
-              <select aria-label="Vai trò" disabled={!editable || busy} value={roleDraft} onChange={(event) => setRoleDraft(event.target.value as Role)}>
-                <option value="" disabled>Chọn vai trò</option>
-                {assignableRoles.map((role) => <option key={role} value={role}>{roleLabels[role]}</option>)}
-              </select>
-              <button className="button button-primary" disabled={!editable || busy || !roleDraft || roleDraft === selected.role || roleDraft === "user"} onClick={() => void saveRole()}>
-                Lưu vai trò
+      {editingUser && editPlan && (
+        <div
+          className="account-edit-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Chỉnh sửa tài khoản và phân quyền"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) closeEditDialog();
+          }}
+        >
+          <div className="account-edit-dialog">
+            <div className="account-edit-dialog-header">
+              <div>
+                <h3>Chỉnh sửa tài khoản</h3>
+                <p className="account-edit-identity">
+                  <strong>{editingUser.fullName}</strong> · {editingUser.email}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="button button-quiet account-edit-close-btn"
+                aria-label="Đóng hộp thoại"
+                disabled={busyAction}
+                onClick={closeEditDialog}
+              >
+                ×
               </button>
             </div>
-          )}
 
-          {selected.role === "nvvp" && (
-            <>
-              <h4>Quyền xem danh sách nhân sự</h4>
-              <p>Hiện tại: <strong>{selected.hasWorkerListGrant ? "Đã được cấp" : "Chưa được cấp"}</strong> (quản lý toàn bộ hồ sơ công nhân: xem, thêm, sửa, xóa).</p>
-              <div className="admin-actions">
-                {selected.hasWorkerListGrant ? (
-                  <button className="button button-danger" disabled={!editable || busy} onClick={() => void setGrant(false)}>Thu hồi quyền</button>
-                ) : (
-                  <button className="button button-primary" disabled={!editable || busy} onClick={() => void setGrant(true)}>Cấp quyền</button>
-                )}
-              </div>
-            </>
-          )}
+            <div className="account-edit-dialog-body">
+              <p className="account-edit-meta">
+                Vai trò hiện tại: <strong>{roleLabel(editingUser.role)}</strong> · Trạng thái:{" "}
+                <strong>{statusLabels[editingUser.status]}</strong>
+              </p>
 
-          {selected.role === "sale" && <p>Vai trò Sale được xem và sửa các hồ sơ do mình phụ trách.</p>}
-          {selected.role === "user" && <p>Vai trò này không có quyền xem danh sách nhân sự.</p>}
+              {!editPlan.editable && (
+                <div className="account-edit-warning" role="alert">
+                  Tài khoản chưa được duyệt nên chưa thể phân quyền.
+                </div>
+              )}
+
+              {editPlan.isAdmin ? (
+                <p className="account-edit-meta">Tài khoản Admin không được chỉnh vai trò tại đây.</p>
+              ) : (
+                <>
+                  <label className="field">
+                    <span>Vai trò</span>
+                    <select
+                      aria-label="Vai trò tài khoản"
+                      disabled={!editPlan.editable || busyAction}
+                      value={editRoleDraft}
+                      onChange={(event) => {
+                        const nextRole = event.target.value as "" | AssignableRole;
+                        setEditRoleDraft(nextRole);
+                        if (nextRole === "nvvp") {
+                          // Never auto-grant worker_list_grant when changing Sale -> NVVP
+                          setEditGrantDraft(editingUser.role === "nvvp" ? Boolean(editingUser.hasWorkerListGrant) : false);
+                        } else {
+                          setEditGrantDraft(false);
+                        }
+                      }}
+                    >
+                      <option value="">Chọn vai trò</option>
+                      {ASSIGNABLE_ROLES.map((role) => (
+                        <option key={role} value={role}>{roleLabels[role]}</option>
+                      ))}
+                    </select>
+                  </label>
+
+                  {editPlan.warnGrantRevoke && (
+                    <div className="account-edit-warning" role="alert">
+                      Cảnh báo: Đổi vai trò từ NVVP sang Sale sẽ tự động thu hồi quyền xem Danh sách tổng
+                      {editingUser.hasWorkerListGrant ? " đang được cấp cho tài khoản này" : " (nếu có)"}. Các hồ sơ công
+                      nhân hiện tại không tự động chuyển người phụ trách.
+                    </div>
+                  )}
+
+                  {editRoleDraft === "nvvp" && (
+                    <div className="account-edit-permission-box">
+                      <h4>Quyền bổ sung (chỉ dành cho NVVP)</h4>
+                      <label className="account-edit-checkbox">
+                        <input
+                          type="checkbox"
+                          disabled={!editPlan.editable || busyAction}
+                          checked={editGrantDraft}
+                          onChange={(event) => setEditGrantDraft(event.target.checked)}
+                        />
+                        <span>Quyền xem Danh sách tổng</span>
+                      </label>
+                      <p className="account-edit-permission-desc">{NVVP_GRANT_DESCRIPTION}</p>
+                    </div>
+                  )}
+
+                  {editRoleDraft === "sale" && (
+                    <p className="account-edit-meta">
+                      Vai trò Sale chỉ xem và chỉnh sửa các hồ sơ công nhân do mình phụ trách (không có quyền Danh sách tổng).
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="account-edit-dialog-footer">
+              <button
+                type="button"
+                className="button button-quiet"
+                disabled={busyAction}
+                onClick={closeEditDialog}
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                className="button button-primary"
+                disabled={!editPlan.canSave || busyAction}
+                onClick={() => void saveEditDialog()}
+              >
+                {busyAction ? "Đang lưu..." : "Lưu"}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </section>
   );
 }
 
+function AssigneeFilterDropdown({
+  value,
+  assignees,
+  loading,
+  error,
+  defaultOpen = false,
+  onChange,
+}: {
+  value: string;
+  assignees: AssigneeOption[];
+  loading: boolean;
+  error: string | null;
+  defaultOpen?: boolean;
+  onChange: (nextValue: string) => void;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const popoverStyle = useAssigneePopoverPosition(open, containerRef, "right");
+  const deduped = deduplicateAssigneeGroups(
+    assignees.filter((item) => item.role === "sale"),
+    assignees.filter((item) => item.role === "nvvp")
+  );
+  const selectedLabel = formatAssigneeFilterLabel(value, assignees);
+
+  useEffect(() => {
+    if (!open) return;
+    function handlePointerDown(event: MouseEvent) {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    }
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        setOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
+  function choose(nextValue: string) {
+    onChange(nextValue);
+    setOpen(false);
+  }
+
+  return (
+    <div className="assignee-picker assignee-filter-picker" ref={containerRef}>
+      <button
+        type="button"
+        className="assignee-trigger"
+        role="combobox"
+        aria-label="Lọc theo người phụ trách"
+        aria-expanded={open}
+        aria-haspopup="listbox"
+        data-assignee-filter-value={value}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <span className="assignee-trigger-text">
+          {loading && !value ? "Đang tải người phụ trách..." : selectedLabel}
+        </span>
+        <span className="assignee-trigger-caret" aria-hidden="true">▾</span>
+      </button>
+
+      {error && !open && (
+        <small className="field-error assignee-filter-inline-error" role="alert">
+          {error}
+        </small>
+      )}
+
+      {open && (
+        <div
+          className="assignee-popover"
+          role="listbox"
+          aria-label="Danh sách lọc người phụ trách"
+          style={popoverStyle}
+        >
+          <div className="assignee-filter-top-options">
+            <button
+              type="button"
+              role="option"
+              aria-selected={value === ""}
+              data-assignee-filter-key=""
+              className={
+                value === ""
+                  ? "assignee-option assignee-option-unassigned selected"
+                  : "assignee-option assignee-option-unassigned"
+              }
+              onClick={() => choose("")}
+            >
+              <span>Tất cả</span>
+            </button>
+            <button
+              type="button"
+              role="option"
+              aria-selected={value === "unassigned"}
+              data-assignee-filter-key="unassigned"
+              className={
+                value === "unassigned"
+                  ? "assignee-option assignee-option-unassigned selected"
+                  : "assignee-option assignee-option-unassigned"
+              }
+              onClick={() => choose("unassigned")}
+            >
+              <span>Chưa phân công</span>
+            </button>
+          </div>
+
+          {error ? (
+            <div className="assignee-filter-error" role="alert">
+              {error}
+            </div>
+          ) : loading && deduped.sales.length === 0 && deduped.nvvps.length === 0 ? (
+            <div className="assignee-column-empty" role="status">
+              Đang tải danh sách người phụ trách...
+            </div>
+          ) : (
+            <div className="assignee-columns">
+              <div className="assignee-column" role="group" aria-label="SALE">
+                <div className="assignee-column-header">SALE</div>
+                {deduped.sales.length === 0 ? (
+                  <div className="assignee-column-empty">Chưa có tài khoản Sale hợp lệ</div>
+                ) : (
+                  deduped.sales.map((sale) => {
+                    const key = `sale:${sale.id}`;
+                    const isSelected = value === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        data-assignee-filter-key={key}
+                        className={isSelected ? "assignee-option selected" : "assignee-option"}
+                        onClick={() => choose(key)}
+                      >
+                        <span className="assignee-option-name">{sale.fullName}</span>
+                        <small className="assignee-option-email">{sale.email}</small>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              <div className="assignee-column" role="group" aria-label="NVVP">
+                <div className="assignee-column-header">NVVP</div>
+                {deduped.nvvps.length === 0 ? (
+                  <div className="assignee-column-empty">Chưa có tài khoản NVVP hợp lệ</div>
+                ) : (
+                  deduped.nvvps.map((nvvp) => {
+                    const key = `nvvp:${nvvp.id}`;
+                    const isSelected = value === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        data-assignee-filter-key={key}
+                        className={isSelected ? "assignee-option selected" : "assignee-option"}
+                        onClick={() => choose(key)}
+                      >
+                        <span className="assignee-option-name">{nvvp.fullName}</span>
+                        <small className="assignee-option-email">{nvvp.email}</small>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function WorkersAdminPage({
+  currentUser,
   role = "admin",
   hasWorkerListGrant = true,
+  scopeMode,
   canEdit = true,
   canDelete = true,
+  initialCreatedDate = "",
+  initialAssignees,
+  initialAssigneeFilterOpen = false,
+  initialListError = null,
+  initialAssigneesError = null,
+  onClearCreatedDate,
   notify,
-}: Pick<Props, "role" | "hasWorkerListGrant" | "canEdit" | "canDelete" | "notify">) {
-  const showSaleFilter = canFilterBySale(role, hasWorkerListGrant);
-  const [listState, setListState] = useState(createInitialWorkerListState);
-  const [debouncedFilters, setDebouncedFilters] = useState<WorkerFilterValues>(emptyWorkerFilters);
+}: Pick<
+  Props,
+  | "currentUser"
+  | "role"
+  | "hasWorkerListGrant"
+  | "canEdit"
+  | "canDelete"
+  | "initialCreatedDate"
+  | "initialAssignees"
+  | "initialAssigneeFilterOpen"
+  | "initialListError"
+  | "initialAssigneesError"
+  | "onClearCreatedDate"
+  | "notify"
+> & {
+  scopeMode?: WorkerListScopeMode;
+}) {
+  const effectiveScopeMode: WorkerListScopeMode = scopeMode ?? (role === "admin" ? "all" : "mine");
+  const isRevokedGlobalView = role === "nvvp" && effectiveScopeMode === "all" && !hasWorkerListGrant;
+  const showSaleFilter = canFilterBySale(role, hasWorkerListGrant, effectiveScopeMode);
+  const effectiveCanDelete = role === "admin" && canDelete;
+  const [listState, setListState] = useState(() =>
+    createInitialWorkerListState(initialCreatedDate ? { createdDate: initialCreatedDate } : undefined)
+  );
+  const [createdDateMode, setCreatedDateMode] = useState<CreatedDateFilterMode>(() =>
+    resolveCreatedDateFilterMode(initialCreatedDate)
+  );
+  const [searchInput, setSearchInput] = useState("");
+  const [reloadTick, setReloadTick] = useState(0);
   const [companies, setCompanies] = useState<Company[]>([]);
-  const [sales, setSales] = useState<SaleOption[]>([]);
+  const [assignees, setAssignees] = useState<AssigneeOption[]>(initialAssignees ?? []);
+  const [assigneesLoading, setAssigneesLoading] = useState(
+    Boolean(showSaleFilter && !initialAssignees && !initialAssigneesError)
+  );
+  const [assigneesError, setAssigneesError] = useState<string | null>(initialAssigneesError);
   const [data, setData] = useState<PageResult<WorkerSummary> | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initialListError);
+  const [listError, setListError] = useState<string | null>(initialListError);
   const [editor, setEditor] = useState<{ id?: string } | null>(null);
+  const requestSeqRef = useRef(0);
+  const activeControllerRef = useRef<AbortController | null>(null);
+
+  const effectiveQuery = toWorkerListQuery(listState, role, hasWorkerListGrant, effectiveScopeMode);
+  const queryKey = serializeWorkerListQuery(effectiveQuery);
+  const latestQueryRef = useRef(effectiveQuery);
+  latestQueryRef.current = effectiveQuery;
+
+  useEffect(() => {
+    if (isRevokedGlobalView) {
+      activeControllerRef.current?.abort();
+      setData(null);
+      setListError(null);
+      setAssignees([]);
+      setAssigneesError(null);
+      setAssigneesLoading(false);
+      setEditor(null);
+    }
+  }, [isRevokedGlobalView]);
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
+    const isCanceled = (error: unknown) =>
+      controller.signal.aborted ||
+      (typeof error === "object" && error !== null && "code" in error && (error as { code?: string }).code === "ERR_CANCELED");
+
     api
-      .get<PageResult<Company>>("/companies", { params: { page: 1, pageSize: 100, sort: "name:asc" } })
+      .get<PageResult<Company>>("/companies", {
+        params: { page: 1, pageSize: 100, sort: "name:asc" },
+        signal: controller.signal,
+      })
       .then((response) => {
         if (active) setCompanies(response.data.items);
       })
       .catch((error: unknown) => {
-        if (active) notify("error", getErrorMessage(error));
+        if (active && !isCanceled(error)) notify("error", getErrorMessage(error));
       });
 
     if (showSaleFilter) {
+      setAssigneesLoading(true);
+      setAssigneesError(null);
       api
-        .get<{ items: SaleOption[] }>("/workers/sales")
+        .get<{ items: AssigneeOption[] }>("/workers/assignees", { signal: controller.signal })
         .then((response) => {
-          if (active) setSales(response.data.items);
+          if (!active) return;
+          setAssignees(Array.isArray(response.data?.items) ? response.data.items : []);
+          setAssigneesError(null);
         })
         .catch((error: unknown) => {
-          if (active) notify("error", getErrorMessage(error));
+          if (!active || isCanceled(error)) return;
+          const message = describeDataLoadError(error, "danh sách người phụ trách");
+          setAssignees([]);
+          setAssigneesError(message);
+          notify("error", message);
+        })
+        .finally(() => {
+          if (active) setAssigneesLoading(false);
         });
     } else {
-      setSales([]);
+      setAssignees([]);
+      setAssigneesError(null);
+      setAssigneesLoading(false);
     }
 
     return () => {
       active = false;
+      controller.abort();
     };
   }, [showSaleFilter, notify]);
 
+  // Debounce ONLY the search text input; reset page = 1 atomically when search is applied so changing pages
+  // then typing never fires an unfiltered page-1 request, and company/reset actions never fire duplicate requests.
   useEffect(() => {
+    if (!shouldApplyDebouncedSearch(searchInput, listState.filters.search)) return;
+    const trimmed = searchInput.trim();
     const timer = window.setTimeout(() => {
-      setDebouncedFilters(listState.filters);
+      setListState((current) => {
+        if (!shouldApplyDebouncedSearch(trimmed, current.filters.search)) return current;
+        return updateWorkerFilter(current, "search", trimmed);
+      });
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [listState.filters]);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const query = toWorkerListQuery(
-        { page: listState.page, pageSize: listState.pageSize, filters: debouncedFilters },
-        role,
-        hasWorkerListGrant
-      );
-      const response = await api.get<PageResult<WorkerSummary>>("/workers", { params: query });
-      const validPage = clampPageAfterLoad(listState.page, response.data.pagination.totalPages);
-      if (validPage !== listState.page) {
-        setListState((current) => ({ ...current, page: validPage }));
-        return;
-      }
-      setData(response.data);
-    } catch (error) {
-      notify("error", getErrorMessage(error));
-    } finally {
-      setLoading(false);
-    }
-  }, [listState.page, listState.pageSize, debouncedFilters, role, hasWorkerListGrant, notify]);
+  }, [searchInput, listState.filters.search]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    if (isRevokedGlobalView) {
+      activeControllerRef.current?.abort();
+      setData(null);
+      setListError(null);
+      setLoading(false);
+      return;
+    }
+
+    activeControllerRef.current?.abort();
+    const controller = new AbortController();
+    activeControllerRef.current = controller;
+    const requestId = ++requestSeqRef.current;
+    const query = latestQueryRef.current;
+
+    setLoading(true);
+    setListError(null);
+    api
+      .get<PageResult<WorkerSummary>>("/workers", { params: query, signal: controller.signal })
+      .then((response) => {
+        if (!isLatestWorkerListRequest(requestId, requestSeqRef.current, controller.signal.aborted)) return;
+        const validPage = clampPageAfterLoad(query.page, response.data.pagination.totalPages);
+        if (validPage !== query.page) {
+          setListState((current) => (current.page === validPage ? current : { ...current, page: validPage }));
+          return;
+        }
+        setListError(null);
+        setData(response.data);
+      })
+      .catch((error: unknown) => {
+        const isCanceled =
+          controller.signal.aborted ||
+          (typeof error === "object" && error !== null && "code" in error && (error as { code?: string }).code === "ERR_CANCELED");
+        if (!isLatestWorkerListRequest(requestId, requestSeqRef.current, isCanceled)) return;
+        const message = describeDataLoadError(error, "danh sách công nhân");
+        setData(null);
+        setListError(message);
+        notify("error", message);
+      })
+      .finally(() => {
+        if (requestSeqRef.current === requestId) {
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [isRevokedGlobalView, queryKey, effectiveScopeMode, reloadTick, notify]);
 
   async function remove(worker: WorkerSummary) {
     if (!window.confirm(`Xóa hồ sơ ${worker.fullName}?`)) return;
     try {
       await api.delete(`/workers/${worker.id}`);
       notify("success", "Đã xóa hồ sơ.");
-      await load();
+      setReloadTick((tick) => tick + 1);
     } catch (error) {
       notify("error", getErrorMessage(error));
     }
   }
 
   const totalPages = Math.max(1, data?.pagination.totalPages ?? 1);
-  const hasFilters = hasActiveWorkerFilters(listState.filters, showSaleFilter);
+  const hasFilters = hasActiveWorkerFilters({ ...listState.filters, search: searchInput }, showSaleFilter);
   const tableStatus = resolveWorkersTableStatus({
     loading,
+    error: listError,
     itemsCount: data?.items.length ?? 0,
     hasActiveFilters: hasFilters,
   });
+  const paginationStatusText = formatPaginationStatus({
+    loading,
+    error: listError,
+    pagination: data?.pagination,
+  });
+
+  const closeEditor = useCallback(() => setEditor(null), []);
+  const handleEditorSaved = useCallback(() => {
+    setEditor(null);
+    setReloadTick((tick) => tick + 1);
+  }, []);
 
   if (editor && canEdit) {
     return (
       <section className="content">
-        <div className="section-heading">
-          <div><h2>{editor.id ? "Sửa hồ sơ công nhân" : "Tạo hồ sơ công nhân"}</h2><p>Các trường có dấu * là bắt buộc.</p></div>
-        </div>
         <WorkerForm
           role={role}
+          hasWorkerListGrant={hasWorkerListGrant}
+          currentUser={currentUser}
           workerId={editor.id}
           notify={notify}
-          onCancel={() => setEditor(null)}
-          onSaved={() => { setEditor(null); void load(); }}
+          onCancel={closeEditor}
+          onSaved={handleEditorSaved}
         />
       </section>
     );
   }
 
+  const listHeading =
+    role === "nvvp"
+      ? effectiveScopeMode === "all"
+        ? "Danh sách công nhân tổng"
+        : "Danh sách công nhân cá nhân"
+      : role === "sale"
+        ? "Danh sách cá nhân"
+        : "Danh sách công nhân";
+
   return (
     <section className="content">
       <div className="section-heading">
         <div>
-          <h2>Danh sách công nhân</h2>
+          <h2>{listHeading}</h2>
           <p>Danh sách tóm tắt, không hiển thị CCCD hay số tài khoản.</p>
         </div>
         {canEdit && <button className="button button-primary" onClick={() => setEditor({})}>Tạo hồ sơ</button>}
@@ -436,8 +1075,8 @@ function WorkersAdminPage({
           aria-label="Tìm theo họ tên hoặc số điện thoại"
           placeholder="Tìm theo họ tên hoặc SĐT..."
           maxLength={120}
-          value={listState.filters.search}
-          onChange={(event) => setListState((current) => updateWorkerFilter(current, "search", event.target.value))}
+          value={searchInput}
+          onChange={(event) => setSearchInput(event.target.value)}
         />
         <select
           aria-label="Lọc theo công ty"
@@ -445,7 +1084,6 @@ function WorkersAdminPage({
           onChange={(event) => {
             const value = event.target.value;
             setListState((current) => updateWorkerFilter(current, "companyId", value));
-            setDebouncedFilters((current) => ({ ...current, companyId: value }));
           }}
         >
           <option value="">Tất cả công ty</option>
@@ -453,85 +1091,150 @@ function WorkersAdminPage({
             <option key={company.id} value={company.id}>{company.name}</option>
           ))}
         </select>
-        <input
-          type="text"
-          aria-label="Lọc theo trung tâm"
-          placeholder="Lọc theo trung tâm..."
-          maxLength={160}
-          value={listState.filters.centerName}
-          onChange={(event) => setListState((current) => updateWorkerFilter(current, "centerName", event.target.value))}
-        />
         {showSaleFilter && (
+          <AssigneeFilterDropdown
+            value={encodeAssigneeFilter(listState.filters)}
+            assignees={assignees}
+            loading={assigneesLoading}
+            error={assigneesError}
+            defaultOpen={initialAssigneeFilterOpen}
+            onChange={(value) => {
+              setListState((current) => updateWorkerAssigneeFilter(current, value));
+            }}
+          />
+        )}
+        <div
+          className={
+            createdDateMode === "custom"
+              ? "created-date-filter created-date-filter-custom"
+              : "created-date-filter"
+          }
+        >
           <select
-            aria-label="Lọc theo Sale phụ trách"
-            value={listState.filters.saleUserId}
+            className="created-date-select"
+            aria-label="Lọc theo ngày tạo"
+            value={createdDateMode}
             onChange={(event) => {
-              const value = event.target.value;
-              setListState((current) => updateWorkerFilter(current, "saleUserId", value));
-              setDebouncedFilters((current) => ({ ...current, saleUserId: value }));
+              const nextMode = event.target.value as CreatedDateFilterMode;
+              setCreatedDateMode(nextMode);
+              if (nextMode === "all") {
+                setListState((current) => applyCreatedDateModeChange(current, "all"));
+                onClearCreatedDate?.();
+              } else if (nextMode === "today") {
+                const todayVn = getVietnamTodayDateString();
+                setListState((current) => applyCreatedDateModeChange(current, "today", todayVn));
+              }
             }}
           >
-            <option value="">Tất cả Sale phụ trách</option>
-            {sales.map((sale) => (
-              <option key={sale.id} value={sale.id}>{sale.fullName} ({sale.email})</option>
-            ))}
+            <option value="all">Tất cả ngày</option>
+            <option value="today">Hôm nay</option>
+            <option value="custom">Chọn ngày</option>
           </select>
-        )}
+          {createdDateMode === "custom" && (
+            <input
+              type="date"
+              className="created-date-input"
+              aria-label="Chọn ngày tạo hồ sơ"
+              value={listState.filters.createdDate ?? ""}
+              onChange={(event) => {
+                const pickedDate = event.target.value;
+                setListState((current) => updateWorkerFilter(current, "createdDate", pickedDate));
+                if (!pickedDate) {
+                  setCreatedDateMode("all");
+                  onClearCreatedDate?.();
+                }
+              }}
+            />
+          )}
+        </div>
         <button
           type="button"
           className="button button-quiet"
           disabled={!hasFilters}
           onClick={() => {
+            setSearchInput("");
+            setCreatedDateMode("all");
             setListState((current) => resetWorkerFilters(current));
-            setDebouncedFilters({ ...emptyWorkerFilters });
+            onClearCreatedDate?.();
           }}
         >
           Xóa bộ lọc
         </button>
       </div>
 
+      {listState.filters.createdDate && (
+        <div
+          className="active-filter-banner"
+          role="status"
+          data-active-created-date={listState.filters.createdDate}
+        >
+          <span>
+            Đang lọc hồ sơ tạo ngày{" "}
+            <strong>{formatVietnamDisplayDate(listState.filters.createdDate)}</strong>
+            {listState.filters.createdDate === getVietnamTodayDateString() ? " (Hôm nay · UTC+7)" : " (UTC+7)"}
+          </span>
+          <button
+            type="button"
+            className="button button-quiet active-filter-clear-btn"
+            onClick={() => {
+              setCreatedDateMode("all");
+              setListState((current) => updateWorkerFilter(current, "createdDate", ""));
+              onClearCreatedDate?.();
+            }}
+          >
+            Xóa lọc ngày tạo
+          </button>
+        </div>
+      )}
+
       <div className="table-wrap">
-        <table>
+        <table className="workers-table">
           <thead>
             <tr>
-              <th>Họ tên</th>
-              <th>Ngày sinh</th>
-              <th>Điện thoại</th>
-              <th>Trung tâm</th>
-              <th>Công ty</th>
-              {showSaleFilter && <th>Sale phụ trách</th>}
-              {(canEdit || canDelete) && <th></th>}
+              <th className="workers-col-name">Họ tên</th>
+              <th className="workers-col-dob">Ngày sinh</th>
+              <th className="workers-col-phone">Điện thoại</th>
+              <th className="workers-col-company">Công ty</th>
+              {showSaleFilter && <th className="workers-col-assignee">Người phụ trách</th>}
+              {(canEdit || effectiveCanDelete) && <th className="workers-col-actions"></th>}
             </tr>
           </thead>
           <tbody>
             {!loading &&
+              !listError &&
+              !isRevokedGlobalView &&
               data?.items.map((worker) => (
                 <tr key={worker.id}>
-                  <td>{worker.fullName}</td>
-                  <td>{worker.dateOfBirth}</td>
-                  <td>{worker.phone}</td>
-                  <td>{worker.centerName}</td>
-                  <td>{worker.companyName}</td>
-                  {showSaleFilter && <td>{worker.saleFullName ?? "Chưa phân công"}</td>}
-                  {(canEdit || canDelete) && (
-                    <td>
+                  <td className="workers-col-name">{worker.fullName}</td>
+                  <td className="workers-col-dob">{worker.dateOfBirth}</td>
+                  <td className="workers-col-phone">{worker.phone}</td>
+                  <td className="workers-col-company">{worker.companyName}</td>
+                  {showSaleFilter && <td className="workers-col-assignee">{formatWorkerAssignee(worker)}</td>}
+                  {(canEdit || effectiveCanDelete) && (
+                    <td className="workers-col-actions">
                       {canEdit && <button className="button button-quiet" onClick={() => setEditor({ id: worker.id })}>Sửa</button>}
-                      {canEdit && canDelete && " "}
-                      {canDelete && <button className="button button-danger" onClick={() => void remove(worker)}>Xóa</button>}
+                      {canEdit && effectiveCanDelete && " "}
+                      {effectiveCanDelete && <button className="button button-danger" onClick={() => void remove(worker)}>Xóa</button>}
                     </td>
                   )}
                 </tr>
               ))}
           </tbody>
         </table>
-        {tableStatus.kind !== "rows" && <div className="empty-state" role="status">{tableStatus.message}</div>}
+        {tableStatus.kind === "error" && (
+          <div className="empty-state empty-state-error" role="alert">{tableStatus.message}</div>
+        )}
+        {(tableStatus.kind === "loading" || tableStatus.kind === "empty") && (
+          <div className="empty-state" role="status">{tableStatus.message}</div>
+        )}
       </div>
 
       <div className="pagination-bar" aria-label="Phân trang danh sách công nhân">
-        <span>{formatPaginationSummary(data?.pagination)}</span>
+        <span>{paginationStatusText}</span>
         <div className="pagination-controls">
           <select
             aria-label="Số hồ sơ mỗi trang"
+            disabled={loading || Boolean(listError)}
             value={listState.pageSize}
             onChange={(event) =>
               setListState((current) => updateWorkerPageSize(current, Number(event.target.value) as WorkerPageSize))
@@ -544,7 +1247,7 @@ function WorkersAdminPage({
           <button
             type="button"
             className="button button-quiet"
-            disabled={loading || listState.page <= 1}
+            disabled={loading || Boolean(listError) || listState.page <= 1}
             onClick={() => setListState((current) => updateWorkerPage(current, current.page - 1, totalPages))}
           >
             Trang trước
@@ -552,7 +1255,7 @@ function WorkersAdminPage({
           <button
             type="button"
             className="button button-quiet"
-            disabled={loading || listState.page >= totalPages}
+            disabled={loading || Boolean(listError) || listState.page >= totalPages}
             onClick={() => setListState((current) => updateWorkerPage(current, current.page + 1, totalPages))}
           >
             Trang sau
@@ -579,16 +1282,24 @@ function AuditPage({ notify }: Pick<Props, "notify">) {
         <div><h2>Nhật ký hoạt động</h2><p>200 thao tác quản trị gần nhất.</p></div>
       </div>
       <div className="table-wrap">
-        <table>
-          <thead><tr><th>Thời gian</th><th>Hành động</th><th>Người thực hiện</th><th>Tài khoản bị tác động</th><th>Chi tiết</th></tr></thead>
+        <table className="audit-table">
+          <thead>
+            <tr>
+              <th className="audit-col-time">Thời gian</th>
+              <th className="audit-col-action">Hành động</th>
+              <th className="audit-col-email">Người thực hiện</th>
+              <th className="audit-col-email">Tài khoản bị tác động</th>
+              <th className="audit-col-details">Chi tiết</th>
+            </tr>
+          </thead>
           <tbody>
             {items?.map((entry) => (
               <tr key={entry.id}>
-                <td>{formatDate(entry.created_at)}</td>
-                <td>{entry.action}</td>
-                <td>{entry.actor_email}</td>
-                <td>{entry.target_email}</td>
-                <td>{entry.details}</td>
+                <td className="audit-col-time">{formatDate(entry.created_at)}</td>
+                <td className="audit-col-action">{entry.action}</td>
+                <td className="audit-col-email">{entry.actor_email}</td>
+                <td className="audit-col-email">{entry.target_email}</td>
+                <td className="audit-col-details">{entry.details}</td>
               </tr>
             ))}
           </tbody>
@@ -599,42 +1310,92 @@ function AuditPage({ notify }: Pick<Props, "notify">) {
   );
 }
 
-function AccountsAndPermissions({ currentUserId, notify }: Pick<Props, "currentUserId" | "notify">) {
-  const data = useAdminUsers(notify);
+function AccountsAndPermissions({
+  currentUserId,
+  notify,
+  initialUsers,
+  initialUsersError,
+  initialAccountFilter,
+  initialEditingUserId,
+}: Pick<
+  Props,
+  "currentUserId" | "notify" | "initialUsers" | "initialUsersError" | "initialAccountFilter" | "initialEditingUserId"
+>) {
+  const data = useAdminUsers(notify, { initialUsers, initialUsersError });
   return (
-    <>
-      <AccountsPage currentUserId={currentUserId} notify={notify} {...data} />
-      <PermissionsPage notify={notify} {...data} />
-    </>
+    <AccountsManagementPage
+      currentUserId={currentUserId}
+      notify={notify}
+      initialAccountFilter={initialAccountFilter}
+      initialEditingUserId={initialEditingUserId}
+      {...data}
+    />
   );
 }
 
-function OverviewPage({ notify }: Pick<Props, "notify">) {
-  const [overview, setOverview] = useState<AdminOverview | null>(null);
-  const [loading, setLoading] = useState(true);
+function OverviewPage({
+  notify,
+  onNavigate,
+  initialOverview = null,
+  initialOverviewError = null,
+}: Pick<Props, "notify" | "onNavigate" | "initialOverview" | "initialOverviewError">) {
+  const [overview, setOverview] = useState<AdminOverview | null>(initialOverview);
+  const [loading, setLoading] = useState(!initialOverview && !initialOverviewError);
+  const [loadError, setLoadError] = useState<string | null>(initialOverviewError);
+  const requestSeqRef = useRef(0);
+  const activeControllerRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
+    activeControllerRef.current?.abort();
+    const controller = new AbortController();
+    activeControllerRef.current = controller;
+    const requestId = ++requestSeqRef.current;
+
     setLoading(true);
+    setLoadError(null);
     try {
-      setOverview((await api.get<AdminOverview>("/admin/overview")).data);
+      const response = await api.get<AdminOverview>("/admin/overview", { signal: controller.signal });
+      if (!isLatestWorkerListRequest(requestId, requestSeqRef.current, controller.signal.aborted)) return;
+      setOverview(response.data);
+      setLoadError(null);
     } catch (error) {
-      notify("error", getErrorMessage(error));
+      const isCanceled =
+        controller.signal.aborted ||
+        (typeof error === "object" && error !== null && "code" in error && (error as { code?: string }).code === "ERR_CANCELED");
+      if (!isLatestWorkerListRequest(requestId, requestSeqRef.current, isCanceled)) return;
+      const message = describeDataLoadError(error, "số liệu tổng quan");
+      setOverview(null);
+      setLoadError(message);
+      notify("error", message);
     } finally {
-      setLoading(false);
+      if (requestSeqRef.current === requestId) {
+        setLoading(false);
+      }
     }
   }, [notify]);
 
   useEffect(() => {
     void load();
+    return () => {
+      activeControllerRef.current?.abort();
+    };
   }, [load]);
 
-  const cards: [string, number, boolean?][] = overview
+  const todayDate = overview?.workers.todayDate || getVietnamTodayDateString();
+  const cards: {
+    label: string;
+    value: number;
+    target: DashboardDestination;
+    createdDate?: string;
+    highlight?: boolean;
+    wide?: boolean;
+  }[] = overview
     ? [
-        ["Tổng công nhân", overview.workers.total, true],
-        ["Công nhân mới (30 ngày)", overview.workers.newLast30Days],
-        ["Tài khoản chờ duyệt", overview.accounts.pending],
-        ["Tài khoản đang hoạt động", overview.accounts.active],
-        ["Công ty", overview.companies],
+        { label: "Tổng công nhân", value: overview.workers.total, target: "workers", highlight: true, wide: true },
+        { label: "Công nhân mới hôm nay", value: overview.workers.newToday, target: "workers", createdDate: todayDate, wide: true },
+        { label: "Tài khoản chờ duyệt", value: overview.accounts.pending, target: "accounts" },
+        { label: "Tài khoản đang hoạt động", value: overview.accounts.active, target: "accounts" },
+        { label: "Công ty", value: overview.companies, target: "companies" },
       ]
     : [];
 
@@ -645,19 +1406,38 @@ function OverviewPage({ notify }: Pick<Props, "notify">) {
           <h2>Tổng quan quản lý công nhân</h2>
           <p>Số liệu lấy trực tiếp từ hệ thống.</p>
         </div>
-        <button className="button button-quiet" disabled={loading} onClick={() => void load()}>{loading ? "Đang tải..." : "Làm mới"}</button>
+        <button type="button" className="button button-quiet" disabled={loading} onClick={() => void load()}>
+          {loading ? "Đang tải..." : "Làm mới"}
+        </button>
       </div>
-      {overview ? (
+      {loading ? (
+        <div className="empty-state" role="status">Đang tải số liệu...</div>
+      ) : loadError ? (
+        <div className="empty-state empty-state-error" role="alert">{loadError}</div>
+      ) : overview ? (
         <div className="dashboard-grid">
-          {cards.map(([label, value, highlight]) => (
-            <article className={highlight ? "dashboard-card dashboard-card-highlight" : "dashboard-card"} key={label}>
-              <span>{label}</span>
-              <strong>{value}</strong>
-            </article>
+          {cards.map((card) => (
+            <button
+              type="button"
+              key={card.label}
+              data-dashboard-target={card.target}
+              data-dashboard-created-date={card.createdDate}
+              className={[
+                "dashboard-card",
+                card.highlight ? "dashboard-card-highlight" : "",
+                card.wide ? "dashboard-card-wide" : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
+              onClick={() => onNavigate?.(card.target, card.createdDate ? { createdDate: card.createdDate } : undefined)}
+            >
+              <span>{card.label}</span>
+              <strong>{card.value}</strong>
+            </button>
           ))}
         </div>
       ) : (
-        <div className="empty-state">{loading ? "Đang tải số liệu..." : "Chưa có số liệu tổng quan."}</div>
+        <div className="empty-state" role="status">Chưa có số liệu tổng quan.</div>
       )}
     </section>
   );
@@ -666,21 +1446,64 @@ function OverviewPage({ notify }: Pick<Props, "notify">) {
 export function AdminPanel({
   view,
   currentUserId,
+  currentUser,
   role = "admin",
   hasWorkerListGrant = true,
   canEdit = true,
   canDelete = true,
+  initialCreatedDate = "",
+  initialAssignees,
+  initialAssigneeFilterOpen = false,
+  initialListError = null,
+  initialAssigneesError = null,
+  initialOverview = null,
+  initialOverviewError = null,
+  initialUsers = null,
+  initialUsersError = null,
+  initialAccountFilter = "active",
+  initialEditingUserId = null,
+  onClearCreatedDate,
+  onNavigate,
   notify,
 }: Props) {
-  if (view === "dashboard") return <OverviewPage notify={notify} />;
-  if (view === "accounts") return <AccountsAndPermissions currentUserId={currentUserId} notify={notify} />;
-  if (view === "workers") {
+  if (view === "dashboard") {
+    return (
+      <OverviewPage
+        notify={notify}
+        onNavigate={onNavigate}
+        initialOverview={initialOverview}
+        initialOverviewError={initialOverviewError}
+      />
+    );
+  }
+  if (view === "accounts") {
+    return (
+      <AccountsAndPermissions
+        currentUserId={currentUserId}
+        notify={notify}
+        initialUsers={initialUsers}
+        initialUsersError={initialUsersError}
+        initialAccountFilter={initialAccountFilter}
+        initialEditingUserId={initialEditingUserId}
+      />
+    );
+  }
+  if (view === "workers" || view === "workers-all") {
+    const scopeMode: WorkerListScopeMode = view === "workers-all" ? "all" : role === "admin" ? "all" : "mine";
     return (
       <WorkersAdminPage
+        currentUser={currentUser}
         role={role}
         hasWorkerListGrant={hasWorkerListGrant}
+        scopeMode={scopeMode}
         canEdit={canEdit}
         canDelete={canDelete}
+        initialCreatedDate={initialCreatedDate}
+        initialAssignees={initialAssignees}
+        initialAssigneeFilterOpen={initialAssigneeFilterOpen}
+        initialListError={initialListError}
+        initialAssigneesError={initialAssigneesError}
+        onClearCreatedDate={onClearCreatedDate}
         notify={notify}
       />
     );

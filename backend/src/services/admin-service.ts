@@ -2,6 +2,7 @@ import type { Transaction } from "sequelize";
 
 import { sequelize } from "../config/database.js";
 import { HttpError } from "../utils/http-error.js";
+import { getVietnamDateUtcBounds, getVietnamTodayDateString } from "../utils/vietnam-date.js";
 import { ensureSchemaReady, execute, select } from "./access-repository.js";
 import {
   guardAdminChange,
@@ -108,16 +109,22 @@ const statusAction: Record<string, AuditAction> = {
 export const adminService: AdminService = {
   async overview() {
     await ensureSchemaReady();
+    const todayDate = getVietnamTodayDateString();
+    const { startUtc, endUtcExclusive } = getVietnamDateUtcBounds(todayDate);
     const [row] = await select(
       `SELECT
          (SELECT COUNT(*) FROM dbo.worker_profiles WHERE deleted_at IS NULL) AS workers_total,
-         (SELECT COUNT(*) FROM dbo.worker_profiles WHERE deleted_at IS NULL AND created_at >= DATEADD(DAY, -30, SYSUTCDATETIME())) AS workers_new,
+         (SELECT COUNT(*) FROM dbo.worker_profiles
+          WHERE deleted_at IS NULL
+            AND created_at >= CAST(:todayStartUtc AS DATETIME2(3))
+            AND created_at < CAST(:todayEndUtcExclusive AS DATETIME2(3))) AS workers_new_today,
          (SELECT COUNT(*) FROM dbo.users WHERE deleted_at IS NULL AND status = 'pending') AS accounts_pending,
          (SELECT COUNT(*) FROM dbo.users WHERE deleted_at IS NULL AND status = 'approved') AS accounts_active,
-         (SELECT COUNT(*) FROM dbo.companies) AS companies`
+         (SELECT COUNT(*) FROM dbo.companies) AS companies`,
+      { todayStartUtc: startUtc, todayEndUtcExclusive: endUtcExclusive }
     );
     return {
-      workers: { total: Number(row.workers_total), newLast30Days: Number(row.workers_new) },
+      workers: { total: Number(row.workers_total), newToday: Number(row.workers_new_today), todayDate },
       accounts: { pending: Number(row.accounts_pending), active: Number(row.accounts_active) },
       companies: Number(row.companies),
     };
@@ -129,7 +136,11 @@ export const adminService: AdminService = {
       `SELECT TOP (200) id, full_name, email, role, status, created_at, deleted_at,
               CASE WHEN EXISTS (SELECT 1 FROM dbo.worker_list_grants g WHERE g.user_id = u.id AND g.revoked_at IS NULL) THEN 1 ELSE 0 END AS has_grant
        FROM dbo.users u
-       WHERE (:status IS NULL OR u.status = :status)
+       WHERE (
+         :status IS NULL
+         OR (:status = 'deleted' AND u.deleted_at IS NOT NULL)
+         OR (:status <> 'deleted' AND u.deleted_at IS NULL AND u.status = :status)
+       )
        ORDER BY u.created_at DESC`,
       { status: status ?? null }
     );

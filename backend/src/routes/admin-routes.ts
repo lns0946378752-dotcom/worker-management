@@ -6,7 +6,7 @@ import { HttpError } from "../utils/http-error.js";
 import { adminRoleSchema, adminStatusSchema, adminUserListQuerySchema, uuidParam } from "../validators/schemas.js";
 
 export type AdminOverview = {
-  workers: { total: number; newLast30Days: number };
+  workers: { total: number; newToday: number; todayDate: string };
   accounts: { pending: number; active: number };
   companies: number;
 };
@@ -53,11 +53,13 @@ export function createAdminRouter(deps: { authenticate: RequestHandler; service:
   router.use(deps.authenticate, requireAdmin);
 
   router.get("/overview", async (_request, response) => {
+    response.setHeader("Cache-Control", "private, no-store");
     response.json(await service.overview());
   });
 
   router.get("/users", validateQuery(adminUserListQuerySchema), async (request, response) => {
     const status = (request.validatedQuery as { status?: string }).status;
+    response.setHeader("Cache-Control", "private, no-store");
     response.json({ items: await service.listUsers(status) });
   });
 

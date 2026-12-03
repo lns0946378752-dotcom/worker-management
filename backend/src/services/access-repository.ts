@@ -33,11 +33,14 @@ export async function ensureSchemaReady(): Promise<void> {
   const columns = await select<{ name: string }>(
     "SELECT COLUMN_NAME AS name FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'users' AND COLUMN_NAME IN ('status', 'deleted_at')"
   );
+  const workerColumns = await select<{ name: string }>(
+    "SELECT COLUMN_NAME AS name FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'worker_profiles' AND COLUMN_NAME = 'nvvp_user_id'"
+  );
   const tables = await select<{ name: string }>(
     "SELECT TABLE_NAME AS name FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME IN ('worker_list_grants', 'worker_profiles', 'worker_profile_files', 'audit_logs')"
   );
 
-  if (columns.length < 2 || tables.length < requiredTables.length) {
+  if (columns.length < 2 || tables.length < requiredTables.length || workerColumns.length < 1) {
     throw new HttpError(503, "Cơ sở dữ liệu chưa được cập nhật cho hệ thống phân quyền. Vui lòng liên hệ quản trị viên.");
   }
 

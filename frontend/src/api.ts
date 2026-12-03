@@ -61,6 +61,8 @@ export type WorkerSummary = {
   companyName: string | null;
   saleUserId?: string | null;
   saleFullName?: string | null;
+  nvvpUserId?: string | null;
+  nvvpFullName?: string | null;
   createdAt: string;
 };
 
@@ -70,6 +72,19 @@ export type SaleOption = {
   email: string;
 };
 
+export type NvvpOption = {
+  id: string;
+  fullName: string;
+  email: string;
+};
+
+export type AssigneeOption = {
+  id: string;
+  fullName: string;
+  email: string;
+  role: "sale" | "nvvp";
+};
+
 export type WorkerListQuery = {
   page: number;
   pageSize: number;
@@ -77,6 +92,10 @@ export type WorkerListQuery = {
   companyId?: string;
   centerName?: string;
   saleUserId?: string;
+  nvvpUserId?: string;
+  unassigned?: boolean;
+  createdDate?: string;
+  scope?: "mine" | "all";
 };
 
 export type WorkerGender = "male" | "female" | "other";
@@ -88,6 +107,7 @@ export type WorkerProfileInput = {
   phone: string;
   gender: WorkerGender;
   saleUserId?: string | null;
+  nvvpUserId?: string | null;
   centerName?: string | null;
   companyId?: string | null;
   insuranceNumber?: string | null;
@@ -118,6 +138,8 @@ export type WorkerIdCardsStatus = {
 
 export type WorkerProfile = WorkerProfileInput & {
   id: string;
+  nvvpFullName?: string | null;
+  nvvpEmail?: string | null;
   createdBy: string | null;
   createdAt: string;
   updatedAt: string | null;
@@ -125,7 +147,7 @@ export type WorkerProfile = WorkerProfileInput & {
 };
 
 export type AdminOverview = {
-  workers: { total: number; newLast30Days: number };
+  workers: { total: number; newToday: number; todayDate: string };
   accounts: { pending: number; active: number };
   companies: number;
 };

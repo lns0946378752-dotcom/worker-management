@@ -14,5 +14,6 @@ export async function login(request: Request, response: Response) {
 }
 
 export async function currentUser(request: Request, response: Response) {
+  response.setHeader("Cache-Control", "private, no-store");
   response.json({ user: toPublicUser(request.auth!) });
 }

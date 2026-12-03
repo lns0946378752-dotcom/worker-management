@@ -101,15 +101,31 @@ export async function restoreSession({ storage, fetchMe, statusOf }: RestoreDeps
   }
 }
 
-export type AppView = "home" | "worker-new" | "dashboard" | "companies" | "accounts" | "workers" | "audit";
+export type AppView = "home" | "worker-new" | "dashboard" | "companies" | "accounts" | "workers" | "workers-all" | "audit";
 
 const publicViews: AppView[] = ["home"];
 const creatorViews: AppView[] = ["worker-new"];
 const workerViews: AppView[] = ["workers"];
+const nvvpGrantedViews: AppView[] = ["workers", "workers-all"];
 const adminViews: AppView[] = ["dashboard", "companies", "accounts", "workers", "audit"];
 
 export function viewToHash(view: AppView): string {
   return `#${view}`;
+}
+
+const accountRoleLabels: Record<Role, string> = {
+  admin: "Admin",
+  sale: "Sale",
+  nvvp: "NVVP",
+  user: "Người dùng",
+};
+
+export function formatRoleLabel(role: Role): string {
+  return accountRoleLabels[role] ?? "Người dùng";
+}
+
+export function resolvePostWorkerNewView(role: Role | null, hasWorkerListGrant = false): AppView {
+  return resolveView("#workers", role, hasWorkerListGrant);
 }
 
 /** The hash is only a hint: a view is used only if the server-confirmed role and permissions may open it. */
@@ -122,9 +138,121 @@ export function resolveView(hash: string, role: Role | null, hasWorkerListGrant 
         ? [...publicViews, ...creatorViews, ...workerViews]
         : role === "nvvp"
           ? hasWorkerListGrant
-            ? [...publicViews, ...creatorViews, ...workerViews]
-            : publicViews
+            ? [...publicViews, ...creatorViews, ...nvvpGrantedViews]
+            : [...publicViews, ...creatorViews, ...workerViews]
           : publicViews;
   if (allowed.includes(requested)) return requested;
   return role === "admin" ? "dashboard" : "home";
+}
+
+export type RevokedGrantNavigation = {
+  nextView: AppView;
+  notice: string | null;
+  clearGlobalCache: boolean;
+};
+
+/**
+ * Resolves post-403 navigation after refreshing /auth/me.
+ * - If NVVP was viewing Danh sách tổng (#workers-all) and lost worker_list_grant, exit cleanly to #home with a notice.
+ * - If NVVP was viewing Danh sách cá nhân (#workers), keep them on #workers without disruption.
+ */
+export function resolveRevokedGrantNavigation(
+  currentView: AppView,
+  previousAccount: Account | null,
+  freshAccount: Account
+): RevokedGrantNavigation {
+  const lostNvvpGrant =
+    previousAccount?.role === "nvvp" &&
+    Boolean(previousAccount.hasWorkerListGrant) &&
+    freshAccount.role === "nvvp" &&
+    !freshAccount.hasWorkerListGrant;
+
+  const nextView = resolveView(viewToHash(currentView), freshAccount.role, Boolean(freshAccount.hasWorkerListGrant));
+
+  if (currentView === "workers-all" && (lostNvvpGrant || nextView !== "workers-all")) {
+    return {
+      nextView: "home",
+      notice: "Quyền xem Danh sách tổng đã bị thu hồi.",
+      clearGlobalCache: true,
+    };
+  }
+
+  return {
+    nextView,
+    notice: null,
+    clearGlobalCache: lostNvvpGrant,
+  };
+}
+
+export const GRANT_POLL_INTERVAL_MS = 5000;
+
+/**
+ * Only poll live grant state while an NVVP with worker_list_grant is viewing Danh sách tổng (#workers-all).
+ * Never polls on Danh sách cá nhân (#workers) or for Admin/Sale.
+ */
+export function shouldPollGlobalListGrant(account: Account | null, view: AppView): boolean {
+  return account?.role === "nvvp" && Boolean(account.hasWorkerListGrant) && view === "workers-all";
+}
+
+export type GlobalGrantPollerOptions = {
+  intervalMs?: number;
+  checkAccount: () => Promise<Account>;
+  onFreshAccount: (fresh: Account) => void;
+  onAuthFailure: (status: 401 | 403) => void;
+  statusOf: (error: unknown) => number | null;
+  schedule?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  cancel?: (handle: ReturnType<typeof setTimeout>) => void;
+};
+
+/**
+ * Polls GET /auth/me sequentially without overlapping in-flight requests.
+ * Returns a cleanup function that immediately cancels the scheduled timer and ignores late responses.
+ */
+export function startGlobalGrantPolling(options: GlobalGrantPollerOptions): () => void {
+  const intervalMs = options.intervalMs ?? GRANT_POLL_INTERVAL_MS;
+  const schedule = options.schedule ?? ((fn, ms) => setTimeout(fn, ms));
+  const cancel = options.cancel ?? ((handle) => clearTimeout(handle));
+
+  let disposed = false;
+  let inFlight = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const scheduleNext = () => {
+    if (disposed) return;
+    timer = schedule(() => {
+      void runCheck();
+    }, intervalMs);
+  };
+
+  const runCheck = async () => {
+    if (disposed || inFlight) return;
+    inFlight = true;
+    try {
+      const fresh = await options.checkAccount();
+      if (disposed) return;
+      options.onFreshAccount(fresh);
+    } catch (error) {
+      if (disposed) return;
+      const status = options.statusOf(error);
+      if (status === 401 || status === 403) {
+        options.onAuthFailure(status);
+        return;
+      }
+    } finally {
+      inFlight = false;
+      if (!disposed) {
+        scheduleNext();
+      }
+    }
+  };
+
+  scheduleNext();
+
+  return () => {
+    disposed = true;
+    if (timer !== null) {
+      cancel(timer);
+      timer = null;
+    }
+  };
 }

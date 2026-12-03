@@ -10,7 +10,7 @@
     "start": "node dist/server.js",
     "lint": "eslint src",
     "test": "tsx --test src/utils/access-token.test.ts src/utils/pagination.test.ts src/validators/schemas.test.ts src/services/access-policy.test.ts src/services/auth-core.test.ts src/middleware/auth-core.test.ts src/routes/access-routes.test.ts",
-    "test:integration": "tsx --test src/integration/access.integration.test.ts",
+    "test:integration": "tsx --test --test-concurrency=1 src/integration/access.integration.test.ts src/integration/nvvp.integration.test.ts src/integration/company.integration.test.ts",
     "seed:admin": "tsx src/scripts/seed-admin.ts",
     "seed:admin:test": "tsx src/scripts/seed-admin-test.ts"
   },

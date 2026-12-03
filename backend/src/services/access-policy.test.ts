@@ -6,6 +6,7 @@ import {
   canDeleteWorker,
   canListAssignableSales,
   canManageAccounts,
+  canManageNvvpAssignment,
   canModifyWorker,
   canReadWorkerDetail,
   canViewWorkerList,
@@ -66,9 +67,11 @@ test("pending, rejected, disabled and deleted accounts have no internal access",
 test("a role change takes effect on the next evaluation", () => {
   assert.equal(canManageAccounts(account("admin")), true);
   assert.equal(canManageAccounts(account("sale")), false);
-  assert.equal(canViewWorkerList(account("nvvp"), { hasWorkerListGrant: true }), true);
-  assert.equal(canViewWorkerList(account("nvvp"), { hasWorkerListGrant: false }), false);
+  assert.equal(canViewWorkerList(account("nvvp"), { hasWorkerListGrant: true }, "all"), true);
+  assert.equal(canViewWorkerList(account("nvvp"), { hasWorkerListGrant: false }, "all"), false);
+  assert.equal(canViewWorkerList(account("nvvp"), { hasWorkerListGrant: false }, "mine"), true);
   assert.equal(canViewWorkerList(account("sale")), true);
+  assert.equal(canViewWorkerList(account("sale"), {}, "all"), false);
 });
 
 test("only admin manages accounts", () => {
@@ -114,27 +117,45 @@ test("sale views and edits only profiles assigned to that sale, and never delete
   assert.equal(canModifyWorker(saleB, {}, { saleUserId: "sale-b" }), true);
 });
 
-test("nvvp with an Admin grant manages all profiles; ungranted nvvp has no worker access", () => {
-  const nvvp = account("nvvp", "approved", null, "nvvp-1");
+test("nvvp without grant has personal scope (nvvp_user_id); granted nvvp accesses personal & global lists but can never delete or assign NVVP", () => {
+  const nvvpA = account("nvvp", "approved", null, "nvvp-a");
+  const nvvpB = account("nvvp", "approved", null, "nvvp-b");
   const grant = { hasWorkerListGrant: true };
 
-  assert.equal(canViewWorkerList(nvvp), false);
-  assert.equal(canCreateWorker(nvvp), false);
-  assert.equal(canReadWorkerDetail(nvvp, {}, { saleUserId: "sale-a" }), false);
-  assert.equal(canModifyWorker(nvvp, {}, { saleUserId: "sale-a" }), false);
-  assert.equal(canDeleteWorker(nvvp), false);
+  // Ungranted NVVP A: personal scope only, no global list, no delete, no NVVP assignment
+  assert.equal(canViewWorkerList(nvvpA), true);
+  assert.equal(canViewWorkerList(nvvpA, {}, "mine"), true);
+  assert.equal(canViewWorkerList(nvvpA, {}, "all"), false);
+  assert.deepEqual(resolveWorkerListScope(nvvpA), { nvvpUserId: "nvvp-a" });
+  assert.deepEqual(resolveWorkerListScope(nvvpA, {}, "mine"), { nvvpUserId: "nvvp-a" });
+  assert.equal(canCreateWorker(nvvpA), true);
+  assert.equal(canReadWorkerDetail(nvvpA, {}, { nvvpUserId: "nvvp-a" }), true);
+  assert.equal(canReadWorkerDetail(nvvpA, {}, { nvvpUserId: "nvvp-b" }), false);
+  assert.equal(canReadWorkerDetail(nvvpA, {}, { saleUserId: "sale-a" }), false);
+  assert.equal(canModifyWorker(nvvpA, {}, { nvvpUserId: "nvvp-a" }), true);
+  assert.equal(canModifyWorker(nvvpA, {}, { nvvpUserId: "nvvp-b" }), false);
+  assert.equal(canModifyWorker(nvvpA, {}, { saleUserId: "sale-a" }), false);
+  assert.equal(canModifyWorker(nvvpB, {}, { nvvpUserId: "nvvp-b" }), true);
+  assert.equal(canDeleteWorker(nvvpA), false);
+  assert.equal(canManageNvvpAssignment(nvvpA), false);
 
-  assert.equal(canViewWorkerList(nvvp, grant), true);
-  assert.equal(resolveWorkerListScope(nvvp, grant), null);
-  assert.equal(canCreateWorker(nvvp, grant), true);
-  assert.equal(canReadWorkerDetail(nvvp, grant, { saleUserId: "sale-a" }), true);
-  assert.equal(canReadWorkerDetail(nvvp, grant, { saleUserId: null }), true);
-  assert.equal(canModifyWorker(nvvp, grant, { saleUserId: "sale-a" }), true);
-  assert.equal(canModifyWorker(nvvp, grant, { saleUserId: null }), true);
-  assert.equal(canDeleteWorker(nvvp, grant), true);
+  // Granted NVVP A: supports both mine & all, edits across system, still CANNOT delete or assign NVVP
+  assert.equal(canViewWorkerList(nvvpA, grant, "all"), true);
+  assert.equal(canViewWorkerList(nvvpA, grant, "mine"), true);
+  assert.equal(resolveWorkerListScope(nvvpA, grant, "all"), null);
+  assert.equal(resolveWorkerListScope(nvvpA, grant), null);
+  assert.deepEqual(resolveWorkerListScope(nvvpA, grant, "mine"), { nvvpUserId: "nvvp-a" });
+  assert.equal(canCreateWorker(nvvpA), true);
+  assert.equal(canReadWorkerDetail(nvvpA, grant, { saleUserId: "sale-a" }), true);
+  assert.equal(canReadWorkerDetail(nvvpA, grant, { nvvpUserId: "nvvp-b" }), true);
+  assert.equal(canReadWorkerDetail(nvvpA, grant, { saleUserId: null, nvvpUserId: null }), true);
+  assert.equal(canModifyWorker(nvvpA, grant, { saleUserId: "sale-a" }), true);
+  assert.equal(canModifyWorker(nvvpA, grant, { nvvpUserId: "nvvp-b" }), true);
+  assert.equal(canDeleteWorker(nvvpA), false);
+  assert.equal(canManageNvvpAssignment(nvvpA), false);
 });
 
-test("admin manages all worker profiles regardless of sale assignment", () => {
+test("admin manages all worker profiles, deletes, and assigns NVVP regardless of assignment", () => {
   const admin = account("admin", "approved", null, "admin-1");
   assert.equal(canViewWorkerList(admin), true);
   assert.equal(resolveWorkerListScope(admin), null);
@@ -142,6 +163,7 @@ test("admin manages all worker profiles regardless of sale assignment", () => {
   assert.equal(canReadWorkerDetail(admin, {}, { saleUserId: "sale-a" }), true);
   assert.equal(canModifyWorker(admin, {}, { saleUserId: "sale-a" }), true);
   assert.equal(canDeleteWorker(admin), true);
+  assert.equal(canManageNvvpAssignment(admin), true);
 });
 
 test("admin and granted nvvp see every company and can list assignable Sales; sale and ungranted nvvp cannot", () => {
@@ -151,16 +173,18 @@ test("admin and granted nvvp see every company and can list assignable Sales; sa
 
   assert.equal(canListAssignableSales(account("admin")), true);
   assert.equal(canListAssignableSales(account("nvvp"), { hasWorkerListGrant: true }), true);
-  assert.equal(canListAssignableSales(account("nvvp"), { hasWorkerListGrant: false }), false);
   assert.equal(canListAssignableSales(account("sale")), false);
+  assert.equal(canListAssignableSales(account("nvvp"), { hasWorkerListGrant: false }), false);
   assert.equal(canListAssignableSales(account("admin", "pending")), false);
+  assert.equal(canListAssignableSales(account("sale", "disabled")), false);
 });
 
-test("sale and granted nvvp can create profiles; ungranted nvvp and pending accounts cannot", () => {
+test("sale and any approved nvvp can create profiles; pending and legacy user accounts cannot", () => {
   assert.equal(canCreateWorker(account("sale")), true);
-  assert.equal(canCreateWorker(account("nvvp")), false);
-  assert.equal(canCreateWorker(account("nvvp"), { hasWorkerListGrant: true }), true);
+  assert.equal(canCreateWorker(account("nvvp")), true);
+  assert.equal(canCreateWorker(account("admin")), true);
   assert.equal(canCreateWorker(account("sale", "pending")), false);
+  assert.equal(canCreateWorker(account("nvvp", "disabled")), false);
   assert.equal(canCreateWorker(account("user")), false);
 });
 
